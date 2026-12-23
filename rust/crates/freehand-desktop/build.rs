@@ -8,6 +8,26 @@ fn main() {
         println!("cargo::rustc-cfg=voice_input");
     }
 
+    if target == "aarch64-apple-darwin" {
+        // ONNX Runtime's CoreML objects use Clang's macOS availability checks even with the CPU provider.
+        let output = std::process::Command::new("xcrun")
+            .args([
+                "--sdk",
+                "macosx",
+                "clang",
+                "--print-file-name=libclang_rt.osx.a",
+            ])
+            .output()
+            .expect("locate the macOS Clang runtime");
+        let path = String::from_utf8(output.stdout).expect("Clang runtime path");
+        let path = path.trim();
+        assert!(
+            output.status.success() && std::path::Path::new(path).is_file(),
+            "macOS Clang runtime not found"
+        );
+        println!("cargo:rustc-link-arg={path}");
+    }
+
     let attributes =
         tauri_build::Attributes::new().app_manifest(tauri_build::AppManifest::new().commands(&[
             "desktop_pick_files",
