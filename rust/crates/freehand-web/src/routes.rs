@@ -2,7 +2,7 @@ use crate::assets::{lookup_static_asset, render_index_html};
 use crate::controller::{
     build_rich_history, decode_base64_image_payload, describe_service_and_account, image_budget,
     paginate_session_history, picture_mime_from_filename, ControllerHub, SessionController,
-    MAX_IMAGE_BYTES,
+    CHATGPT_PLAN, MAX_IMAGE_BYTES,
 };
 use crate::html_preview::{is_html_file, HtmlPreviewHub};
 use crate::security::{
@@ -69,6 +69,7 @@ pub struct AppState {
     pub workbench_state: WorkbenchStateStore,
     pub terminals: TerminalHub,
     pub html_previews: HtmlPreviewHub,
+    pub(crate) plan_limits: crate::limits::PlanLimits,
     pub oauth_flow: std::sync::Mutex<Option<OAuthFlowHandle>>,
     pub launch_cwd: PathBuf,
     pub started_at: f64,
@@ -1789,7 +1790,7 @@ async fn handle_workbench_get(
                     row["model"] = json!(s.config.model);
                     // Usage opens filtered by the service label from the active session, not the wire protocol.
                     let (service, _) = describe_service_and_account(&s.config, &auth);
-                    row["plan"] = json!(service == "ChatGPT plan");
+                    row["plan"] = json!(service == CHATGPT_PLAN);
                     row["service"] = json!(service);
                     row["input"] = json!(s.meta.input_tokens);
                     row["output"] = json!(s.meta.output_tokens);
@@ -1803,7 +1804,14 @@ async fn handle_workbench_get(
                 json!({ "items": items, "note": "Local session estimates, not a provider bill or remaining subscription quota." }),
             )
         }
-        "limits" => json_ok(json!({ "items": [] })),
+        "limits" => {
+            if AuthStore::load().active_account().is_none() {
+                return json_ok(json!({ "items": [] }));
+            }
+            let fresh = q.get("fresh").is_some_and(|v| v == "1");
+            let item = st.plan_limits.read(fresh).await;
+            json_ok(json!({ "items": [item] }))
+        }
         "model-metadata" => {
             let m = q.get("model").map(|s| s.as_str()).unwrap_or("");
             let md = lookup_model_metadata(m);

@@ -110,6 +110,28 @@ def test_usage_page_leads_with_the_total_and_shows_each_models_share(client, chr
     assert not chrome_page.exceptions
 
 
+def test_sidebar_plan_ring_tracks_active_service_and_shortest_window(client, chrome_page):
+    sid = wb.create(client)
+    start(chrome_page, client, sid)
+    chrome_page.wait_for("!serviceLimits.asking")
+    chrome_page.eval("""(async () => {
+      const real = window.fetch;
+      const items = [{ service: 'ChatGPT plan', plan: 'plus', state: 'ok', windows: [
+        { minutes: 10080, used_percent: 41 }, { minutes: 300, used_percent: 4 }] }];
+      window.fetch = (path, options) => String(path).startsWith('/api/workbench/limits')
+        ? Promise.resolve(new Response(JSON.stringify({ items }))) : real(path, options);
+      await Promise.all([drawService('Other API'), drawService('ChatGPT plan')]);
+    })()""")
+    ring = "$('service').querySelector('.quota-ring')"
+    assert chrome_page.eval(f"{ring}.style.getPropertyValue('--left')") == "96"
+    assert chrome_page.eval(f"{ring}.offsetWidth > 0 && !{ring}.classList.contains('low')")
+    assert chrome_page.eval("[...$('service-card').querySelectorAll('.left')].map(e => e.textContent)") == [
+        '59% left', '96% left']
+    chrome_page.eval("drawService('Other API')")
+    assert not chrome_page.eval(f"Boolean({ring})")
+    assert not chrome_page.exceptions
+
+
 def test_usage_page_opens_on_the_service_in_use_and_keeps_a_plan_apart_from_money_spent(client, chrome_page):
     sid = wb.create(client)
     start(chrome_page, client, sid)

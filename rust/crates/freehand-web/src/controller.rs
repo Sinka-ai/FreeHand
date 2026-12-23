@@ -23,6 +23,7 @@ use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
+pub(crate) const CHATGPT_PLAN: &str = "ChatGPT plan";
 const RING_BUFFER_MAX: usize = 500;
 const PAGE_MAX_LINES: usize = 420;
 const PAGE_MAX_BYTES: usize = 512 * 1024;
@@ -1140,7 +1141,7 @@ pub fn describe_service_and_account(
 ) -> (String, String) {
     if let Some(acc) = store.chatgpt_account_for(cfg) {
         return (
-            "ChatGPT plan".into(),
+            CHATGPT_PLAN.into(),
             acc.email.clone().unwrap_or_else(|| "ChatGPT".into()),
         );
     }

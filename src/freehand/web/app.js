@@ -2940,6 +2940,12 @@ function paintService() {
     if (w.resets_at) card.append(el("span", "when", resetsIn(w.resets_at)));
   }
 }
+function updateServiceLimits(items) {
+  // The user may have switched services while the server was fetching all plans.
+  serviceLimits.item = items.find((item) => item.service === serviceLimits.name) || null;
+  serviceLimits.at = Date.now();
+  paintService();
+}
 async function drawService(name, fresh = false) {
   const changed = name !== serviceLimits.name;
   if (changed) Object.assign(serviceLimits, { name, item: null, at: 0 });
@@ -2949,10 +2955,7 @@ async function drawService(name, fresh = false) {
   serviceLimits.asking = true;
   try {
     const found = await api("/api/workbench/limits");
-    if (name !== serviceLimits.name) return;
-    serviceLimits.item = (found.items || []).find((item) => item.service === name) || null;
-    serviceLimits.at = Date.now();
-    paintService();
+    updateServiceLimits(found.items || []);
   } catch { /* the name stays; a ring that cannot be read is not drawn */ } finally { serviceLimits.asking = false; }
 }
 

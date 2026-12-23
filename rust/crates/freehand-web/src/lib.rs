@@ -1,6 +1,7 @@
 pub mod assets;
 pub mod controller;
 pub mod html_preview;
+mod limits;
 pub mod pty_terminal;
 pub mod routes;
 pub mod security;
@@ -87,6 +88,7 @@ pub async fn start_web_server(opts: WebServerOptions) -> Result<RunningWebServer
         terminals: TerminalHub::default(),
         html_previews: HtmlPreviewHub::default(),
         oauth_flow: Mutex::new(None),
+        plan_limits: limits::PlanLimits::default(),
         launch_cwd,
         started_at: now_unix(),
         build_id,

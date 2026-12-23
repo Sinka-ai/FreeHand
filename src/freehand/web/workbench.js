@@ -1199,6 +1199,7 @@
         const found = await request("limits", fresh ? { fresh: 1 } : {}).catch(() => ({ items: [] }));
         if (!active(body)) return;
         limitItems = found.items;
+        if (fresh) updateServiceLimits(limitItems);
         drawLimits();
       };
       loadLimits(false);
