@@ -28,6 +28,38 @@ FAKE_USAGE = """(() => {
 })()"""
 
 
+def test_session_tokens_follow_calls_and_reset_without_counting_cached_input_twice(client, chrome_page):
+    sid = wb.create(client)
+    client.hub.controller(sid).agent.meta.update(input_tokens=12345, cached_tokens=8192, output_tokens=155)
+    start(chrome_page, client, sid)
+    meter = "document.querySelector('#hint .token-usage')"
+    assert chrome_page.eval(f"{meter}.textContent") == "12.3K in (8.2K cached) · 155 out · 12.5K tokens"
+    assert chrome_page.eval(f"{meter}.title") == "12,345 in (8,192 cached) · 155 out · 12,500 tokens"
+    chrome_page.set_viewport(390, 760)
+    assert chrome_page.eval(f"{meter}.offsetWidth > 0 && $('hint').scrollWidth <= $('hint').clientWidth")
+    chrome_page.eval("show({type:'usage', usage:{input_tokens:20000,cached_tokens:15000,output_tokens:500}})")
+    assert chrome_page.eval(f"{meter}.title") == "20,000 in (15,000 cached) · 500 out · 20,500 tokens"
+    chrome_page.eval("clearSession()")
+    assert not chrome_page.eval(f"Boolean({meter})")
+    assert not chrome_page.exceptions
+
+
+def test_usage_page_shows_tokens_on_a_plan_with_no_dollar_amount(client, chrome_page):
+    sid = wb.create(client)
+    start(chrome_page, client, sid)
+    chrome_page.eval("""(() => {
+      const items = [{ service: view.state.service, plan: true, model: 'test', updated: Date.now() / 1000,
+        cost: 0, input: 350, output: 20 }];
+      const real = window.fetch;
+      window.fetch = (path, options) => String(path).startsWith('/api/workbench/usage')
+        ? Promise.resolve(new Response(JSON.stringify({items}))) : real(path, options);
+    })()""")
+    chrome_page.eval("void openSettings('usage')")
+    chrome_page.wait_for("Boolean(document.querySelector('.usage-empty'))")
+    assert chrome_page.eval("document.querySelector('.usage-empty').textContent") == "370 tokens used in this period."
+    assert not chrome_page.exceptions
+
+
 def test_usage_page_leads_with_the_total_and_shows_each_models_share(client, chrome_page):
     sid = wb.create(client)
     start(chrome_page, client, sid)
@@ -75,6 +107,28 @@ def test_usage_page_leads_with_the_total_and_shows_each_models_share(client, chr
     chrome_page.set_viewport(390, 760)
     assert chrome_page.eval("$('dialog').scrollWidth <= $('dialog').clientWidth")
     review_screenshots(chrome_page, "usage-narrow")
+    assert not chrome_page.exceptions
+
+
+def test_sidebar_plan_ring_tracks_active_service_and_shortest_window(client, chrome_page):
+    sid = wb.create(client)
+    start(chrome_page, client, sid)
+    chrome_page.wait_for("!serviceLimits.asking")
+    chrome_page.eval("""(async () => {
+      const real = window.fetch;
+      const items = [{ service: 'ChatGPT plan', plan: 'plus', state: 'ok', windows: [
+        { minutes: 10080, used_percent: 41 }, { minutes: 300, used_percent: 4 }] }];
+      window.fetch = (path, options) => String(path).startsWith('/api/workbench/limits')
+        ? Promise.resolve(new Response(JSON.stringify({ items }))) : real(path, options);
+      await Promise.all([drawService('Other API'), drawService('ChatGPT plan')]);
+    })()""")
+    ring = "$('service').querySelector('.quota-ring')"
+    assert chrome_page.eval(f"{ring}.style.getPropertyValue('--left')") == "96"
+    assert chrome_page.eval(f"{ring}.offsetWidth > 0 && !{ring}.classList.contains('low')")
+    assert chrome_page.eval("[...$('service-card').querySelectorAll('.left')].map(e => e.textContent)") == [
+        '59% left', '96% left']
+    chrome_page.eval("drawService('Other API')")
+    assert not chrome_page.eval(f"Boolean({ring})")
     assert not chrome_page.exceptions
 
 

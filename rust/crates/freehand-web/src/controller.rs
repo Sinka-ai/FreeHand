@@ -23,6 +23,7 @@ use tokio::process::Command;
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
+pub(crate) const CHATGPT_PLAN: &str = "ChatGPT plan";
 const RING_BUFFER_MAX: usize = 500;
 const PAGE_MAX_LINES: usize = 420;
 const PAGE_MAX_BYTES: usize = 512 * 1024;
@@ -448,6 +449,15 @@ impl SessionController {
                     "type": "model_call",
                     "turn": turn,
                 }));
+            }
+            AgentEvent::Usage(usage) => {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .session
+                    .meta
+                    .set_token_totals(usage);
+                self.emit(json!({ "type": "usage", "usage": usage }));
             }
             AgentEvent::TextDelta(delta) => {
                 {
@@ -1108,6 +1118,7 @@ pub fn build_controller_state(inner: &ControllerInner) -> Value {
         "connection": conn_id,
         "account": account_label,
         "service": service_label,
+        "usage": s.meta.token_totals(),
         "context_tokens": used,
         "context_window": window,
         "context_share": share,
@@ -1128,19 +1139,11 @@ pub fn describe_service_and_account(
     cfg: &freehand_core::config::SessionConfig,
     store: &AuthStore,
 ) -> (String, String) {
-    if cfg.provider == "openai-responses"
-        && cfg
-            .api_base
-            .trim_end_matches('/')
-            .eq_ignore_ascii_case("https://api.openai.com/v1")
-        && cfg.api_key_env.is_none()
-    {
-        if let Some(acc) = store.active_account() {
-            return (
-                "ChatGPT plan".into(),
-                acc.email.clone().unwrap_or_else(|| "ChatGPT".into()),
-            );
-        }
+    if let Some(acc) = store.chatgpt_account_for(cfg) {
+        return (
+            CHATGPT_PLAN.into(),
+            acc.email.clone().unwrap_or_else(|| "ChatGPT".into()),
+        );
     }
     for svc in SERVICES {
         if svc

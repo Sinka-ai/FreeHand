@@ -406,6 +406,9 @@
     [/^New sessions use the (.+) API\.$/, "新会话使用 $1 接口。"],
     [/^No file has changed since “(.+)”\.$/, "自“$1”以来没有文件改动。"],
     [/^\$([\d.,]+) estimated · (\d+) sessions?$/, "预估 $$$1 · $2 个会话"],
+    [/^([\d.,KM]+) in · ([\d.,KM]+) out · ([\d.,KM]+) tokens$/, "输入 $1 · 输出 $2 · 共 $3 tokens"],
+    [/^([\d.,KM]+) in \(([\d.,KM]+) cached\) · ([\d.,KM]+) out · ([\d.,KM]+) tokens$/,
+      "输入 $1（已缓存 $2）· 输出 $3 · 共 $4 tokens"],
     [/^([\d,]+) input tokens · ([\d,]+) output tokens$/, "输入 $1 tokens · 输出 $2 tokens"],
     [/^(.+) in managed workspaces · (.+) disk space available$/, "托管工作空间占用 $1 · 磁盘可用 $2"],
   );

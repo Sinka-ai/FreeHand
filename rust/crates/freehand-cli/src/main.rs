@@ -29,7 +29,9 @@ use freehand_core::oauth::{
     DEFAULT_OAUTH_PORT,
 };
 use freehand_core::prompt::discover_skills;
-use freehand_core::session::{list_all_sessions, trash_session, CreateSessionOpts, SessionHandle};
+use freehand_core::session::{
+    list_all_sessions, trash_session, CreateSessionOpts, SessionHandle, TokenTotals,
+};
 use freehand_core::stats_gc::{
     collect_usage_stats, format_bytes_human, run_garbage_collection, sync_models_catalog,
 };
@@ -44,6 +46,16 @@ use std::process::Command;
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+fn format_token_usage(usage: TokenTotals) -> String {
+    format!(
+        "in {} · out {} · cached {} · {} tokens",
+        fmt_commas(usage.input_tokens),
+        fmt_commas(usage.output_tokens),
+        fmt_commas(usage.cached_tokens),
+        fmt_commas(usage.total()),
+    )
+}
 
 #[derive(Parser, Debug)]
 #[command(

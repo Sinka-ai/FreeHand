@@ -773,7 +773,8 @@ mod tests {
                         ),
                         1 => concat!(
                             "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c_good\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"printf 'safe_ok' > safe.txt\\\"}\"}}\n\n",
-                            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":260,\"output_tokens\":22}}}\n\n"
+                            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":260,",
+                            "\"input_tokens_details\":{\"cached_tokens\":100},\"output_tokens\":22}}}\n\n"
                         ),
                         2 => concat!(
                             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Completed **safely**!\"}\n\n",
@@ -833,13 +834,14 @@ mod tests {
             "data:image/png;base64,{}",
             base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png_bytes)
         );
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
         let res = agent
             .run_turn(
                 Some(UserTurnInput {
                     text: "Run task safely".into(),
                     image_data_urls: vec![b64_img],
                 }),
-                None,
+                Some(ev_tx),
                 CancellationToken::new(),
             )
             .await
@@ -847,6 +849,16 @@ mod tests {
 
         assert_eq!(res.status, "replied");
         assert_eq!(res.turns_used, 3);
+        let mut totals = Vec::new();
+        while let Ok(event) = ev_rx.try_recv() {
+            if let AgentEvent::Usage(u) = event {
+                totals.push((u.input_tokens, u.cached_tokens, u.output_tokens, u.total()));
+            }
+        }
+        assert_eq!(
+            totals,
+            [(200, 0, 25, 225), (460, 100, 47, 507), (770, 100, 61, 831)]
+        );
         assert_eq!(saw_hook_veto_in_wire.load(Ordering::SeqCst), 1);
         assert_eq!(
             fs::read_to_string(work_dir.join("safe.txt")).unwrap(),
@@ -1238,6 +1250,68 @@ for raw in sys.stdin:
         assert!(gc_rep.freed_bytes > 0);
         assert!(!fh_home.join("trace").join("deleted-session-99").exists());
         assert!(!fh_home.join("trash").join(&s2_id).exists());
+    }
+
+    #[tokio::test]
+    async fn test_python_chatgpt_connection_with_generated_key_env() {
+        use crate::auth::{resolve_credential, OAuthAccount};
+
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("FREEHAND_HOME", tmp.path());
+        let key_env = "FREEHAND_CONNECTION_012345ABCDEF_API_KEY";
+        let mut store = AuthStore {
+            active: Some("test".into()),
+            ..Default::default()
+        };
+        store.accounts.insert(
+            "test".into(),
+            OAuthAccount {
+                access_token: uuid::Uuid::new_v4().to_string(),
+                refresh_token: Some(uuid::Uuid::new_v4().to_string()),
+                expires_at: (chrono::Utc::now().timestamp() + 3600) as f64,
+                plan_usage: true,
+                ..Default::default()
+            },
+        );
+        store.save().unwrap();
+
+        let mut cfg = SessionConfig {
+            auth: "chatgpt".into(),
+            api_key_env: Some(key_env.into()),
+            ..Default::default()
+        };
+        let cred = resolve_credential(&cfg).await.unwrap();
+        assert!(cred.is_chatgpt_plan);
+
+        store
+            .api_keys
+            .insert(key_env.into(), uuid::Uuid::new_v4().to_string());
+        store.save().unwrap();
+        assert!(resolve_credential(&cfg).await.unwrap().is_chatgpt_plan);
+        for mode in ["auto", "api_key"] {
+            cfg.auth = mode.into();
+            assert!(!resolve_credential(&cfg).await.unwrap().is_chatgpt_plan);
+        }
+        cfg.auth = "auto".into();
+        cfg.api_key_env = Some("OPENAI_API_KEY".into());
+        assert!(resolve_credential(&cfg).await.unwrap().is_chatgpt_plan);
+        cfg.api_key_env = Some(key_env.into());
+        cfg.auth = "chatgpt".into();
+        cfg.extra.insert(
+            "gateway".into(),
+            json!({"api_base": "https://example.invalid/v1"}),
+        );
+        assert!(resolve_credential(&cfg).await.is_err());
+        cfg.extra.insert("gateway".into(), Value::Null);
+        assert!(resolve_credential(&cfg).await.unwrap().is_chatgpt_plan);
+        cfg.api_base = "https://example.invalid/v1".into();
+        assert!(resolve_credential(&cfg).await.is_err());
+
+        cfg.api_base = SessionConfig::default().api_base;
+        store.accounts.clear();
+        store.save().unwrap();
+        assert!(resolve_credential(&cfg).await.is_err());
     }
 
     #[tokio::test]

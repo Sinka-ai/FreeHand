@@ -245,6 +245,10 @@ pub async fn run_headless(
         Err(error) => return Ok(report_error(error, json_mode)),
     };
     if !json_mode {
+        let usage = agent.session.meta.token_totals();
+        if usage.total() > 0 {
+            eprintln!("Session: {}", crate::format_token_usage(usage));
+        }
         return Ok(final_output(&res, io::stdout(), io::stderr())?);
     }
     let meta = &agent.session.meta;

@@ -82,6 +82,22 @@ impl AuthStore {
             acc.plan_usage && acc.refresh_token.as_ref().is_some_and(|s| !s.is_empty())
         })
     }
+    // Use the same rule for requests, the connection picker and the session label.
+    pub fn chatgpt_account_for(&self, cfg: &SessionConfig) -> Option<&OAuthAccount> {
+        let is_official_openai = cfg.provider == "openai-responses"
+            && cfg
+                .api_base
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case("https://api.openai.com/v1");
+        let use_plan = cfg.auth == "chatgpt"
+            || (cfg.auth == "auto" && matches!(explicit_key(cfg), None | Some("OPENAI_API_KEY")));
+        if is_official_openai && use_plan && !cfg.extra.get("gateway").is_some_and(|g| !g.is_null())
+        {
+            self.active_account()
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -167,14 +183,19 @@ pub fn local_endpoint(base: &str) -> bool {
     }
 }
 
+fn explicit_key(cfg: &SessionConfig) -> Option<&str> {
+    cfg.api_key_env
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
 pub fn key_env_for_config(cfg: &SessionConfig) -> Option<String> {
     if matches!(cfg.auth.as_str(), "none" | "chatgpt") {
         return None;
     }
-    if let Some(explicit) = &cfg.api_key_env {
-        if !explicit.trim().is_empty() {
-            return Some(explicit.trim().to_string());
-        }
+    if let Some(explicit) = explicit_key(cfg) {
+        return Some(explicit.to_string());
     }
     let base = cfg.api_base.trim_end_matches('/');
     for svc in SERVICES {
@@ -213,34 +234,20 @@ pub async fn resolve_credential(cfg: &SessionConfig) -> Result<ResolvedCredentia
     let store = AuthStore::try_load()?;
     let endpoint = cloud_endpoint(&cfg.api_base);
     let local = local_endpoint(&cfg.api_base);
-    let is_official_openai = cfg.provider == "openai-responses"
-        && cfg
-            .api_base
-            .trim_end_matches('/')
-            .eq_ignore_ascii_case("https://api.openai.com/v1");
-    let explicit_key = cfg
-        .api_key_env
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let use_plan = cfg.auth == "chatgpt"
-        || (cfg.auth == "auto" && matches!(explicit_key, None | Some("OPENAI_API_KEY")));
-    if is_official_openai && use_plan {
-        if let Some(acc) = store.active_account() {
-            let now = chrono::Utc::now().timestamp() as f64;
-            let token = if acc.access_token.is_empty() || acc.expires_at - now < 300.0 {
-                crate::oauth::refresh_chatgpt_oauth_account(acc).await?
-            } else {
-                acc.access_token.clone()
-            };
-            return Ok(ResolvedCredential {
-                token,
-                source: CredentialSource::ChatGptOAuth {
-                    email: acc.email.clone(),
-                },
-                is_chatgpt_plan: true,
-            });
-        }
+    if let Some(acc) = store.chatgpt_account_for(cfg) {
+        let now = chrono::Utc::now().timestamp() as f64;
+        let token = if acc.access_token.is_empty() || acc.expires_at - now < 300.0 {
+            crate::oauth::refresh_chatgpt_oauth_account(acc).await?
+        } else {
+            acc.access_token.clone()
+        };
+        return Ok(ResolvedCredential {
+            token,
+            source: CredentialSource::ChatGptOAuth {
+                email: acc.email.clone(),
+            },
+            is_chatgpt_plan: true,
+        });
     }
     if cfg.auth == "chatgpt" {
         return Err(anyhow!(
@@ -248,6 +255,7 @@ pub async fn resolve_credential(cfg: &SessionConfig) -> Result<ResolvedCredentia
         ));
     }
 
+    let explicit_key = explicit_key(cfg);
     let copilot_base = endpoint == Some(CloudEndpoint::Copilot)
         || (local
             && std::env::var("FREEHAND_GITHUB_API_BASE").as_deref() == Ok(cfg.api_base.as_str()));

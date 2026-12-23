@@ -17,6 +17,7 @@ use freehand_core::mcp::{list_mcp_servers, list_mcp_tools};
 use freehand_core::prompt::discover_skills;
 use freehand_core::session::{
     list_all_sessions, trash_session, CreateSessionOpts, MessageTurnIndex, SessionHandle,
+    SessionMeta,
 };
 use freehand_core::snapshots::{RewindFilePreview, SnapshotManager};
 use freehand_core::stats_gc::collect_usage_stats;
@@ -552,6 +553,12 @@ impl TuiApp {
             }
             AgentEvent::ModelCall { turn } => {
                 self.activity = format!("Turn {turn} · Thinking…");
+            }
+            AgentEvent::Usage(usage) => {
+                // The worker's final session can arrive before the last queued event.
+                if self.busy {
+                    self.session.meta.set_token_totals(usage);
+                }
             }
             AgentEvent::ReasoningDelta(d) => {
                 self.activity = "Reasoning…".into();
@@ -2845,8 +2852,28 @@ fn draw_timeline(f: &mut Frame, area: Rect, app: &TuiApp, pal: &ThemePalette) {
 }
 
 fn draw_meter(f: &mut Frame, area: Rect, app: &TuiApp, pal: &ThemePalette) {
-    let m = &app.session.meta;
     let window = app.session.config.context_window.unwrap_or(272_000).max(1);
+    let highlight = app.slam_until.is_some_and(|t| Instant::now() < t);
+    let line = meter_line(
+        &app.session.meta,
+        window,
+        highlight,
+        pal,
+        area.width as usize,
+    );
+    f.render_widget(
+        Paragraph::new(line).style(Style::default().bg(pal.bar_bg)),
+        area,
+    );
+}
+
+fn meter_line(
+    m: &SessionMeta,
+    window: u64,
+    highlight: bool,
+    pal: &ThemePalette,
+    width: usize,
+) -> Line<'static> {
     let used = m.last_context_tokens;
     let ratio = ((used as f64) / (window as f64)).clamp(0.0, 1.0);
 
@@ -2859,7 +2886,7 @@ fn draw_meter(f: &mut Frame, area: Rect, app: &TuiApp, pal: &ThemePalette) {
         bar.push(EIGHTHS[idx]);
     }
 
-    let bar_color = if app.slam_until.map(|t| Instant::now() < t).unwrap_or(false) {
+    let bar_color = if highlight {
         pal.spark
     } else if ratio < 0.5 {
         pal.ok
@@ -2875,11 +2902,14 @@ fn draw_meter(f: &mut Frame, area: Rect, app: &TuiApp, pal: &ThemePalette) {
         "n/a".into()
     };
 
-    let line = Line::from(vec![
-        Span::styled(" ctx ", Style::default().fg(pal.dim)),
-        Span::styled("▕", Style::default().fg(pal.dim)),
+    let dim = Style::default().fg(pal.dim);
+    let muted = Style::default().fg(pal.muted);
+    let usage = crate::format_token_usage(m.token_totals());
+    let cost = format!("  │  cost {cost_txt}");
+    let mut line = Line::from(vec![
+        Span::styled(" ctx ▕", dim),
         Span::styled(bar, Style::default().fg(bar_color)),
-        Span::styled("▏ ", Style::default().fg(pal.dim)),
+        Span::styled("▏ ", dim),
         Span::styled(
             format!(
                 "{} / {} ({:.1}%)",
@@ -2887,25 +2917,33 @@ fn draw_meter(f: &mut Frame, area: Rect, app: &TuiApp, pal: &ThemePalette) {
                 fmt_commas(window),
                 ratio * 100.0
             ),
-            Style::default().fg(pal.muted),
+            muted,
         ),
-        Span::styled("  │  cached ", Style::default().fg(pal.dim)),
-        Span::styled(fmt_commas(m.cached_tokens), Style::default().fg(pal.muted)),
-        Span::styled("  │  cost ", Style::default().fg(pal.dim)),
-        Span::styled(cost_txt, Style::default().fg(pal.heading_fg)),
-        Span::styled(
-            format!(
-                "  │  turns {} · bash {} · ctx-edits {}",
-                m.turn, m.commands_run, m.transcript_edits
-            ),
-            Style::default().fg(pal.dim),
-        ),
+        Span::styled("  │  ", dim),
     ]);
-
-    f.render_widget(
-        Paragraph::new(line).style(Style::default().bg(pal.bar_bg)),
-        area,
+    // Prioritize session totals over the graph when the terminal is narrow.
+    let remaining = width.saturating_sub(usage.chars().count());
+    if line.width() + cost.chars().count() > remaining {
+        line = Line::styled(
+            format!(" ctx {:.0}%  │  ", ratio * 100.0),
+            Style::default().fg(bar_color),
+        );
+        if line.width() > remaining {
+            line = Line::default();
+        }
+    }
+    line.push_span(Span::styled(usage, muted));
+    if line.width() + cost.chars().count() <= width {
+        line.push_span(Span::styled(cost, Style::default().fg(pal.heading_fg)));
+    }
+    let activity = format!(
+        "  │  turns {} · bash {} · ctx-edits {}",
+        m.turn, m.commands_run, m.transcript_edits
     );
+    if line.width() + activity.chars().count() <= width {
+        line.push_span(Span::styled(activity, dim));
+    }
+    line
 }
 
 fn draw_composer(f: &mut Frame, area: Rect, app: &TuiApp, pal: &ThemePalette) {
@@ -3389,5 +3427,26 @@ mod tests {
         assert!(collect_project_files(project).is_empty());
         fs::write(project.join("проекты с пробелами.md"), "").unwrap();
         assert_eq!(collect_project_files(project), ["проекты с пробелами.md"]);
+    }
+
+    #[test]
+    fn meter_keeps_session_totals_separate_from_context_on_narrow_terminals() {
+        let mut meta = SessionMeta::new("session");
+        meta.input_tokens = 123_456;
+        meta.cached_tokens = 40_000;
+        meta.output_tokens = 789;
+        meta.last_context_tokens = 20_000;
+        let pal = ThemeMode::Dark.palette();
+        for width in [80, 180] {
+            let line = meter_line(&meta, 100_000, false, &pal, width);
+            assert!(line.width() <= width);
+            let text = line.to_string();
+            assert!(text.contains("in 123,456 · out 789 · cached 40,000 · 124,245 tokens"));
+            assert!(text.contains(if width == 80 {
+                "ctx 20%"
+            } else {
+                "20,000 / 100,000"
+            }));
+        }
     }
 }
