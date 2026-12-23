@@ -26,3 +26,16 @@ tauri = { version = "2", features = [] }
 tempfile.workspace = true
 tokio.workspace = true
 url.workspace = true
+
+# Keep other desktop targets buildable without a native ONNX Runtime distribution.
+[target.'cfg(any(all(target_os="linux",target_env="gnu"), all(target_os="macos",target_arch="aarch64")))'.dependencies]
+cpal = "0.18"
+hex.workspace = true
+ort = { version = "=2.0.0-rc.15", default-features = false, features = [
+    "std", "api-31", "download-binaries", "tls-rustls",
+] }
+reqwest.workspace = true
+rubato = "0.16"
+rustfft = "6"
+sha2.workspace = true
+tokio-util.workspace = true

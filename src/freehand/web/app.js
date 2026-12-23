@@ -13,6 +13,7 @@ const ICONS = {
   menu: "M4 7h16M4 12h16M4 17h16", more: "M5 12h.01M12 12h.01M19 12h.01", send: "M12 19V5M5 12l7-7 7 7",
   moreVertical: "M12 5h.01M12 12h.01M12 19h.01", overview: "M5 4h14v16H5zM8 8h8M8 12h8M8 16h5",
   stop: "M8.5 8.5h7v7h-7z", close: "M6 6l12 12M18 6L6 18", check: "M5 12.5l4.5 4.5L19 7.5",
+  mic: "M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0zM5 11v1a7 7 0 0 0 14 0v-1M12 19v3",
   plus: "M12 5v14M5 12h14", search: "M17.5 11a6.5 6.5 0 1 1-13 0 6.5 6.5 0 0 1 13 0zM20 20l-4.4-4.4",
   chev: "M9 6l6 6-6 6", down: "M7 10l5 5 5-5", up: "M7 14l5-5 5 5", back: "M15 6l-6 6 6 6",
   external: "M14 4h6v6M20 4l-9 9M18 14v6H4V6h6",
@@ -3851,6 +3852,7 @@ function keepDraft() {
   if (view.session && view.overview && had !== hasDraft(key)) drawSessions();
 }
 function bringDraft() {
+  view.voice?.cancel();
   hidePopup();
   const key = draftKey();
   backlog.at = -1;
@@ -3925,6 +3927,7 @@ async function openSession(id, carry = false, onOpen) {
   view.assetTicket = String(data.asset_ticket);
   scheduleAssetTicket(id, data.asset_ticket_expires_in);
   if (view.session !== id) {
+    view.voice?.cancel();
     closeDrawer();
     if (carry) {
       const from = draftKey();
@@ -4566,7 +4569,7 @@ function syncWaiting(state) {
 }
 
 async function send(mode = "steer") {
-  if (view.sending) return;                           // prevent duplicate turns on rapid double-Enter
+  if (view.sending || view.voice) return;             // prevent duplicate turns on rapid double-Enter
   if (pendingAttachments().length) { toast("Wait for the attached files to finish reading"); return; }
   if (attachmentReads.some((r) => r.key === draftKey() && r.error)) {
     notice("Some attachments could not be added. Remove or reattach the failed files before sending.");
@@ -6358,10 +6361,136 @@ function connect(which) {
   openSettings("account", which === "more" || !which ? "pick" : which);
 }
 
+// A partial transcript is a preview, never a draft. Only the final result creates one undoable edit.
+function setupVoice(voice) {
+  const button = $("voice"), cancel = $("voice-cancel"), track = $("voice-track"), preview = $("voice-preview");
+  const state = $("voice-state"), meter = $("voice-meter"), time = $("voice-time");
+  const shortcut = MOD === "⌘" ? "⇧⌘D" : "Ctrl+Shift+D";
+  const bars = Array.from({ length: 22 }, () => el("i"));
+  meter.append(...bars);
+  cancel.append(icon("close"));
+  button.hidden = false;
+
+  function show(active, listening = false) {
+    const label = listening ? "Finish dictation" : "Voice input";
+    button.title = `${label} (${shortcut})`;
+    button.setAttribute("aria-label", label);
+    button.setAttribute("aria-pressed", String(listening));
+    button.disabled = active && !listening;
+    button.replaceChildren(icon(listening ? "check" : "mic"));
+    $("composer").classList.toggle("dictating", active);
+    cancel.hidden = track.hidden = !active;
+    meter.hidden = time.hidden = !listening;
+    if (!active) {
+      preview.hidden = true;
+      preview.textContent = "";
+      for (const bar of bars) bar.style.height = "";
+    }
+  }
+  show(false);
+
+  function insert(text) {
+    if (!text) { toast("No speech detected"); return; }
+    const before = input.value.slice(0, input.selectionStart), after = input.value.slice(input.selectionEnd);
+    const pad = before && !/[\s([{«“]$/.test(before) && !/^[.,!?;:]/.test(text) ? " " : "";
+    const end = after && !/^[\s.,!?;:)\]}»”]/.test(after) ? " " : "";
+    const prefix = before + pad + text + end;
+    setInput(prefix + after, prefix.length);
+    backlog.at = -1;
+    grow();
+    revealLastLine();
+  }
+
+  async function start() {
+    if (view.sending || dialog.open || view.voice) return;
+    hidePopup();
+    window.freehandSuggestions?.cancel();
+    const key = draftKey(), id = crypto.getRandomValues(new Uint32Array(1))[0];
+    const job = { cancel: abort, listening: false, finishing: false };
+    const current = () => view.voice === job;
+    view.voice = job;
+    function reset() {
+      view.voice = null;
+      show(false);
+    }
+    function abort() {
+      if (!current()) return;
+      reset();
+      voice("cancel", id).catch(() => {});
+    }
+    function update(message) {
+      if (!current() || job.finishing) return;
+      if (message.percent !== undefined) { state.textContent = `GigaAM · ${message.percent}%`; return; }
+      if (!message.listening) return;
+      if (!job.listening) {
+        job.listening = true;
+        job.started = performance.now();
+        show(true, true);
+        state.textContent = "Listening…";
+      }
+      const sec = Math.floor((performance.now() - job.started) / 1000);
+      const clock = `${Math.floor(sec / 60)}:${String(sec % 60).padStart(2, "0")}`;
+      if (time.textContent !== clock) time.textContent = clock;
+      for (let i = 1; i < bars.length; i++) bars[i - 1].style.height = bars[i].style.height;
+      bars.at(-1).style.height = `${3 + 19 * (message.level || 0)}px`;
+      if (message.text && preview.textContent !== message.text) {
+        preview.textContent = message.text;
+        preview.hidden = false;
+        preview.scrollTop = preview.scrollHeight;
+      }
+    }
+    job.finish = async () => {
+      if (!job.listening || job.finishing) return;
+      job.finishing = true;
+      show(true);
+      state.textContent = "Finishing dictation…";
+      try { await voice("finish", id); }
+      catch (err) { if (current()) { abort(); toast(String(err)); } }
+    };
+    show(true);
+    state.textContent = "Loading GigaAM…";
+    try {
+      const result = await voice("start", id, update);
+      if (!current() || draftKey() !== key) return;
+      if (result?.missing) {
+        const ok = await confirmDialog("Download GigaAM v4?",
+          "Download the Russian and English model from Hugging Face (251 MB). Audio stays on this device. "
+          + "Click the microphone again after installation to start dictating.", "Download");
+        if (!ok || !current()) return;
+        state.textContent = "GigaAM · 0%";
+        await voice("install", id, update);
+        if (current()) toast("Voice input ready. Click the microphone to start.");
+      } else if (result) insert(result.text.trim());
+    } catch (err) {
+      if (current()) toast(String(err));
+    } finally {
+      if (current()) reset();
+    }
+  }
+  function toggle() {
+    if (view.voice) view.voice.finish(); else start();
+  }
+  button.addEventListener("click", toggle);
+  cancel.addEventListener("click", () => { view.voice?.cancel(); input.focus(); });
+  addEventListener("pagehide", () => view.voice?.cancel());
+  document.addEventListener("keydown", (event) => {
+    if (dialog.open || composing(event) || event.defaultPrevented) return;
+    const stop = view.voice && event.key === "Escape";
+    const finish = view.voice && event.target === input && event.key === "Enter" && !event.shiftKey;
+    const hotkey = (event.metaKey || event.ctrlKey) && event.shiftKey && !event.altKey && event.code === "KeyD";
+    if (!stop && !finish && !hotkey) return;
+    event.preventDefault();
+    event.stopPropagation();   // Esc cancels the recording, not an agent working in the same conversation.
+    if (event.repeat) return;
+    if (stop) { view.voice.cancel(); input.focus(); } else toggle();
+  }, true);
+}
+
 // ---- wiring -------------------------------------------------------------------------------------------------------
 $("menu").append(icon("menu"));
 $("more").append(icon("moreVertical"));
 $("attach").append(icon("plus"));
+if (desktop?.voice) setupVoice(desktop.voice);
 $("new").prepend(icon("plus"));
 $("add-project").append(icon("plus"));
 $("new-conversation").append(icon("plus"));

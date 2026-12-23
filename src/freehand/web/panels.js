@@ -283,7 +283,7 @@
   // ---- the branch, under the message --------------------------------------------------------------------------------
   const branchChip = button("chip branch", "");
   branchChip.setAttribute("aria-haspopup", "dialog");
-  $("attach").after(branchChip);
+  $("voice").after(branchChip);
   function drawBranch() {
     const s = summary;
     const next = view.session ? null : view.nextWorktree;

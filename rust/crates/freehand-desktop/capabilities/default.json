@@ -16,6 +16,7 @@
     "core:window:allow-hide",
     "core:event:default",
     "allow-desktop-pick-files",
+    "allow-desktop-voice",
     "allow-desktop-stat-paths",
     "allow-desktop-thumbnail-for",
     "allow-desktop-set-shortcuts",

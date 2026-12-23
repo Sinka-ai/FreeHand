@@ -36,6 +36,14 @@
     "Archived conversations": "已归档会话", "Search in the sidebar": "在侧栏中搜索",
     "Welcome to Freehand": "欢迎使用 Freehand", "Give the model a freehand.": "让模型放手去做。",
     "Your model. Your files. Room to get things done.": "用你选择的模型，在你的文件里，把想法变成成果。",
+    "Voice input": "语音输入", "Finish dictation": "完成听写", "Cancel voice input": "取消语音输入",
+    "Cancel voice input (Esc)": "取消语音输入 (Esc)", "Loading GigaAM…": "正在加载 GigaAM…",
+    "Listening…": "正在听写…", "Finishing dictation…": "正在完成听写…", "No speech detected": "未检测到语音",
+    "Download GigaAM v4?": "下载 GigaAM v4？",
+    ["Download the Russian and English model from Hugging Face (251 MB). Audio stays on this device. "
+      + "Click the microphone again after installation to start dictating."]:
+      "从 Hugging Face 下载俄语和英语模型（251 MB）。音频只在本机处理。安装后再次点击麦克风开始听写。",
+    "Voice input ready. Click the microphone to start.": "语音输入已就绪。点击麦克风开始听写。",
     "Local file": "本地文件", "Attached files": "附件",
     "Add images or files (or paste, or drop them here)": "添加图片或文件（也可以粘贴或拖入）",
     "Ask anything, or describe a task": "问个问题，或描述你想完成的任务",
@@ -396,6 +404,7 @@
     [/^Model: (.+), from your next message$/, "模型：$1，从下一条消息起生效"],
     [/^“(.+)” is done$/, "“$1”已完成"],
     [/^Add to favorites \((.+)\)$/, "加入收藏（$1）"], [/^Remove from favorites \((.+)\)$/, "取消收藏（$1）"],
+    [/^Voice input \((.+)\)$/, "语音输入（$1）"], [/^Finish dictation \((.+)\)$/, "完成听写（$1）"],
     [/^Hide the sidebar \((.+)\)$/, "隐藏侧栏（$1）"], [/^Show the sidebar \((.+)\)$/, "显示侧栏（$1）"],
     [/^Sessions, projects and actions \((.+)\)$/, "会话、项目与操作（$1）"],
     // by name: a session called "Rotate the API key" keeps its title

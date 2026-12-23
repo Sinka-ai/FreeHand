@@ -123,9 +123,17 @@
             <span id="next-question-text"></span><kbd aria-hidden="true">Tab</kbd>
           </div>
         </div>
+        <div id="voice-preview" class="raw" hidden></div>
         <div class="bar">
           <button id="attach" class="icon" type="button" title="Add images or files (or paste, or drop them here)"
                   aria-label="Attach images or files"></button>
+          <button id="voice" class="icon" type="button" aria-label="Voice input" hidden></button>
+          <div id="voice-track" hidden>
+            <span id="voice-state" role="status"></span><span id="voice-time"></span>
+            <span id="voice-meter" aria-hidden="true"></span>
+          </div>
+          <button id="voice-cancel" class="icon" type="button" aria-label="Cancel voice input"
+                  title="Cancel voice input (Esc)" hidden></button>
           <span class="grow"></span>
           <button id="model" class="chip" type="button" title="Model and reasoning effort" hidden></button>
           <button id="send" class="round" type="submit" title="Send (Enter)"></button>

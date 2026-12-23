@@ -159,6 +159,12 @@
           "markdownDescription": "Enables the desktop_thumbnail_for command without any pre-configured scope."
         },
         {
+          "description": "Enables the desktop_voice command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-desktop-voice",
+          "markdownDescription": "Enables the desktop_voice command without any pre-configured scope."
+        },
+        {
           "description": "Enables the notice_open command without any pre-configured scope.",
           "type": "string",
           "const": "allow-notice-open",
@@ -217,6 +223,12 @@
           "type": "string",
           "const": "deny-desktop-thumbnail-for",
           "markdownDescription": "Denies the desktop_thumbnail_for command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the desktop_voice command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-desktop-voice",
+          "markdownDescription": "Denies the desktop_voice command without any pre-configured scope."
         },
         {
           "description": "Denies the notice_open command without any pre-configured scope.",

@@ -52,6 +52,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
   <string>public.app-category.developer-tools</string>
   <key>LSMinimumSystemVersion</key>
   <string>11.0</string>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Freehand uses the microphone for local voice input when you start dictation.</string>
   <key>NSHighResolutionCapable</key>
   <true/>
 </dict>

@@ -1,5 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+#[cfg(voice_input)]
+mod voice;
+
 use base64::Engine;
 use freehand_core::config::{freehand_home, write_atomic_0600};
 use freehand_web::routes::AppState;
@@ -1144,6 +1147,7 @@ fn create_notice_window(app: &AppHandle) -> tauri::Result<WebviewWindow> {
 }
 
 fn build_preload_init_script(auth_token: &str) -> String {
+    let has_voice = cfg!(voice_input);
     let platform = if cfg!(target_os = "macos") {
         "darwin"
     } else if cfg!(target_os = "windows") {
@@ -1399,6 +1403,11 @@ fn build_preload_init_script(auth_token: &str) -> String {
 
   window.freehandDesktop = {{
     platform: PLATFORM,
+    voice: {has_voice} ? async (action, id, onUpdate) => {{
+      const updates = new window.__TAURI__.core.Channel();
+      if (onUpdate) updates.onmessage = onUpdate;
+      return invokeDesktop("desktop_voice", {{ action, id, updates }});
+    }} : null,
     pickFolder: async () => (await postDesktop("pick-folder")).folder || null,
     lastFolder: async () => (await postDesktop("last-folder")).folder || null,
     rememberFolder: (folder) => {{ postDesktop("remember-folder", {{ folder }}); }},
@@ -1729,6 +1738,8 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             desktop_pick_files,
+            #[cfg(voice_input)]
+            voice::desktop_voice,
             desktop_stat_paths,
             desktop_thumbnail_for,
             desktop_set_shortcuts,
@@ -1792,6 +1803,15 @@ fn main() {
                     .hidden_title(true);
             }
 
+            #[cfg(voice_input)]
+            {
+                app.manage(voice::Voice::default());
+                win_builder = win_builder.on_page_load(|window, payload| {
+                    if matches!(payload.event(), tauri::webview::PageLoadEvent::Started) {
+                        window.state::<voice::Voice>().close();
+                    }
+                });
+            }
             let main_win = win_builder.build()?;
 
             // Pre-create hidden floating notification window (`notice`)
@@ -1810,12 +1830,16 @@ fn main() {
                     }
                 }
                 WindowEvent::CloseRequested { .. } => {
+                    #[cfg(voice_input)]
+                    handle_for_events.state::<voice::Voice>().close();
                     let _ = bridge_for_events.capture_window_bounds(&win_for_events, true);
                     if let Some(notice_win) = handle_for_events.get_webview_window("notice") {
                         let _ = notice_win.destroy();
                     }
                 }
                 WindowEvent::Destroyed => {
+                    #[cfg(voice_input)]
+                    handle_for_events.state::<voice::Voice>().close();
                     if let Some(notice_win) = handle_for_events.get_webview_window("notice") {
                         let _ = notice_win.destroy();
                     }
@@ -2132,8 +2156,15 @@ global.window.addEventListener = (t, fn) => {{ (winListeners[t] ||= []).push(fn)
 
 global.window.__TAURI__ = {{
   core: {{
+    Channel: class {{}},
     invoke: async (cmd, args) => {{
       invoked.push([cmd, args]);
+      if (cmd === "desktop_voice") {{
+        assert.strictEqual(args.id, 12);
+        assert.strictEqual(args.action, "start");
+        args.updates.onmessage({{ listening: true }});
+        return {{ text: "Привет" }};
+      }}
       if (cmd === "desktop_pick_files") {{
         return [
           {{ path: "/tmp/a.txt", name: "a.txt", size: 5, mime: "text/plain", data_b64: Buffer.from("hello").toString("base64") }},
@@ -2164,6 +2195,12 @@ global.window.__TAURI__ = {{
 {notice_js}
 
 (async () => {{
+  if (window.freehandDesktop.voice) {{
+    let listening = false;
+    const result = await window.freehandDesktop.voice("start", 12, msg => listening = msg.listening);
+    assert(listening);
+    assert.strictEqual(result.text, "Привет");
+  }}
   assert.strictEqual(typeof window.freehandDesktop.pathFor, "function");
   assert.strictEqual(typeof window.freehandNotice.onNotice, "function");
 

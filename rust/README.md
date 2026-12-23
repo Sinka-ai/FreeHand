@@ -9,6 +9,23 @@
 Для отдельного профиля задайте `FREEHAND_HOME`. Веб-интерфейс запрашивает доверие при первом сообщении
 в новой папке. CLI учитывает этот выбор при загрузке инструкций проекта.
 
+## Голосовой ввод в приложении Tauri
+
+На Linux (glibc, x86-64 и ARM64) и macOS (Apple Silicon) нажмите микрофон рядом с кнопкой вложений
+или `Ctrl+Shift+D` (`⌘⇧D` на Mac). При первом запуске подтвердите загрузку
+[потоковой версии GigaAM v4 RNN-T INT8](https://huggingface.co/pdasilem/gigaam-v4-rnnt-stream-int8-onnx)
+с Hugging Face (251 МБ). Приложение проверяет SHA-256 файлов и хранит их в
+`~/.freehand/models/gigaam-v4-rnnt-stream-int8/` (или в `models/` внутри `FREEHAND_HOME`).
+
+После установки нажмите микрофон ещё раз и дождитесь индикатора записи. Используется системный микрофон
+по умолчанию. Русская и английская речь распознаются локально на CPU. Аудио не сохраняется и не отправляется.
+Нажмите галочку или повторите сочетание клавиш, чтобы вставить текст в позицию курсора или заменить выделение.
+`Esc` отменяет запись. Через пять минут диктовка завершается автоматически. Сообщение не отправляется:
+получившийся текст остаётся обычным редактируемым черновиком.
+
+Для сборки `freehand-desktop` на Linux дополнительно нужны заголовки ALSA (`libasound2-dev` в Debian/Ubuntu).
+При первой сборке `ort` загружает нативную библиотеку ONNX Runtime. Python для диктовки не нужен.
+
 ---
 
 ## Workspace Architecture
@@ -17,13 +34,13 @@
 rust/
 ├── Cargo.toml
 ├── scripts/
-│   ├── bundle_macos_app.sh     # Packages native Tauri v2 macOS Freehand.app (~20 MB)
+│   ├── bundle_macos_app.sh     # Packages native Tauri v2 macOS Freehand.app
 │   └── bench_vs_python.py      # Reproducible side-by-side benchmark vs Python Freehand
 └── crates/
     ├── freehand-core/          # Core runtime, OAuth, all cloud providers, WS steer, MCP, compaction, hooks, calltrace, HTML export, stats/gc, shadow-git /undo & rewind
     ├── freehand-web/           # Axum HTTP+SSE server, WAL SQLite workbench.sqlite3, POSIX openpty terminals, separate-origin HTML preview sandbox, embedded Web UI
     ├── freehand-cli/           # Single 13 MB `freehand` binary: headless (-p/--json), ACP v1 stdio server, background web daemon, all CLI subcommands, full 60fps ratatui TUI
-    └── freehand-desktop/       # Native Tauri v2 desktop app (Freehand.app, ~20 MB): floating notice card + chime, Dock badge, QuickLook thumbnails, Finder drag-and-drop, dynamic menus
+    └── freehand-desktop/       # Tauri v2 desktop app: notifications, QuickLook, file picker, local dictation
 ```
 
 ### Features
@@ -60,13 +77,15 @@ rust/
   - Complete `/api/*` & `/api/workbench/*` route coverage (live `steer`, rewind/revert/put-back, HTML export, live browser ChatGPT OAuth sign-in in Settings, MCP tool discovery, multi-connections, CSV, scripts, skills, full `gitflow` worktrees & `gh pr`, async follow-up `suggestions`).
 
 - **Tauri v2 Native Desktop (`freehand-desktop`)**:
-  - Single ~`20 MB` `Freehand.app` booting `freehand-web` in-process on `127.0.0.1:0` (`TitleBarStyle::Overlay` hidden-inset traffic lights).
+  - `Freehand.app` boots `freehand-web` in-process on `127.0.0.1:0` (`TitleBarStyle::Overlay` on macOS).
   - Secondary frameless non-focus-stealing floating notification card (`freehand-notice://` serving `desktop/notice.html` + `notice-sound.js`) + macOS Dock badge count on unseen turns.
   - Synchronous `window.freehandDesktop.pathFor(file)` `WeakMap` across native file picker and OS Finder drag-and-drop (`Drop` & `Shift+Drop`), plus macOS QuickLook `qlmanage` thumbnails (`thumbnailFor`), window bounds persistence, dynamic `setShortcuts` menu rebuilds, and `draft-recovery.json` crash replay.
 
 ---
 
 ## Real Benchmarks: Python vs Rust (Apple Silicon, macOS `aarch64`)
+
+Desktop bundle size below predates the addition of ONNX Runtime. Speech weights are a separate download.
 
 Reproduce anytime with `./.venv/bin/python rust/scripts/bench_vs_python.py`:
 
