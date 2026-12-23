@@ -732,7 +732,7 @@ const toBottom = () => {
   syncLatest();
 };
 function followScroll() {
-  if (log.scrollTop < lastScrollTop && log.scrollTop < 100) log.querySelector(".earlier")?.loadPage();
+  if (log.scrollTop < lastScrollTop && log.scrollTop < log.clientHeight) log.querySelector(".earlier")?.loadPage();
   if (log.scrollTop < lastScrollTop - 1) view.stuck = fromBottom() < 8;      // up: let go, unless at the bottom
   else if (fromBottom() < 24) { view.stuck = true; view.unseenContent = false; }
   lastScrollTop = log.scrollTop;
@@ -2111,7 +2111,20 @@ function replay(history, busy, root) {
   }
 }
 
-function earlierButton(cursor, previews) {
+// A page of formatted replies can contain many screens. Keep distant turns off the live layout until needed.
+function olderStart(history) {
+  let start = history.length, chars = 0;
+  for (let i = history.length - 1; i >= 0; i--) {
+    const ev = history[i];
+    chars += (ev.text?.length || 0) + (ev.output?.length || 0);
+    if (ev.type !== "user" || ev.queued) continue;
+    if (chars > 8192 && start < history.length) return start;
+    start = i;
+  }
+  return 0;
+}
+
+function earlierButton(cursor, previews, cached = null) {
   const button = el("button", "earlier", "Load earlier messages");
   button.type = "button";
   button.previews = previews;
@@ -2120,15 +2133,21 @@ function earlierButton(cursor, previews) {
   let pending;
   const load = sessionLoad;
   const current = () => load === sessionLoad && button.isConnected;
-  button.loadPage = () => current() && (pending ||= fetchPage());
-  async function fetchPage() {
+  button.loadPage = (all = false) => current() && (pending ||= fetchPage(all));
+  async function fetchPage(all) {
     button.disabled = true;
     button.textContent = "Loading…";
     try {
-      const page = await api(`/api/sessions/${view.session}?history=recent&before=${encodeURIComponent(cursor)}`);
+      const path = `/api/sessions/${view.session}?history=recent&before=${encodeURIComponent(cursor)}`;
+      const page = await (cached || api(path));
       if (!current()) return false;
-      const fragment = olderFragment(page.history);
-      if (page.older) fragment.prepend(earlierButton(page.older, previews.slice(0, page.history[0].n)));
+      const start = all ? 0 : olderStart(page.history);
+      const fragment = olderFragment(page.history.slice(start));
+      if (start || page.older) {
+        const rest = start ? { history: page.history.slice(0, start), older: page.older } : null;
+        const prior = previews.slice(0, page.history[start].n);
+        fragment.prepend(earlierButton(rest ? cursor : page.older, prior, rest));
+      }
       const anchor = button.nextElementSibling, top = anchor.getBoundingClientRect().top;
       button.replaceWith(fragment);
       const shift = anchor.getBoundingClientRect().top - top;
@@ -2172,7 +2191,7 @@ async function loadThrough(n, wanted = () => true) {
   while (load === sessionLoad && wanted()) {
     const earlier = log.querySelector(".earlier");
     if (!earlier || earlier.previews.length <= n) return true;
-    if (!await earlier.loadPage()) break;
+    if (!await earlier.loadPage(true)) break;
   }
   return false;
 }

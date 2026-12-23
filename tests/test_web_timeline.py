@@ -348,6 +348,67 @@ def long_session(count=75):
     return d.name
 
 
+def test_scroll_requests_history_before_the_top_and_keeps_the_reader_visible(page):
+    sid = long_session()
+    page.eval(f'openSession("{sid}")')
+    page.eval("""
+        window.first = log.querySelector('.you');
+        window.requests = 0;
+        window.gate = new Promise(resolve => window.release = resolve);
+        const original = window.fetch;
+        window.fetch = async (...args) => {
+          if (String(args[0]).includes('&before=')) { requests++; await gate; }
+          return original(...args);
+        };
+        log.scrollTop = Math.floor(log.clientHeight / 2);
+    """)
+    page.wait_for('requests === 1', timeout=2)
+    page.eval("log.scrollTop = 0; window.position = first.getBoundingClientRect().top")
+    page.wait_for("log.querySelector('.earlier').disabled")
+    assert page.eval("first.isConnected && first.getBoundingClientRect().bottom > log.getBoundingClientRect().top")
+    page.eval("release()")
+    page.wait_for("log.querySelectorAll('.you').length === 64")
+    assert page.eval("requests === 1 && first.isConnected")
+    assert page.eval("Math.abs(first.getBoundingClientRect().top - position) < 2")
+
+
+def test_large_history_page_is_reused_without_skipping_or_splitting_turns(page):
+    sid = long_session()
+    page.eval(f'openSession("{sid}")')
+    page.eval("""
+        window.requests = 0;
+        const original = window.api;
+        window.api = async path => {
+          const data = await original(path);
+          if (path.includes('&before=') && !requests++) {
+            const expanded = [];
+            for (const ev of data.history) {
+              if (ev.type === "assistant") {
+                expanded.push({ type: "user", text: "queued", queued: true });
+                ev.text += "x".repeat(10000);
+              }
+              expanded.push(ev);
+            }
+            data.history = expanded;
+          }
+          return data;
+        };
+        window.first = log.querySelector('.you');
+        log.scrollTop = 0;
+        window.anchorY = first.getBoundingClientRect().top;
+    """)
+    page.wait_for("log.querySelector('.you') !== first")
+    assert page.eval("log.querySelector('.you').dataset.n === '42' && log.querySelectorAll('.you.queued').length === 1")
+    assert page.eval("Math.abs(first.getBoundingClientRect().top - anchorY) < 2")
+    page.eval("log.scrollTop = 0")
+    page.wait_for("log.querySelector('.you').dataset.n === '41'")
+    assert page.eval("requests === 1 && log.querySelector('.earlier').previews.length === 41")
+    assert page.eval("loadThrough(0)")
+    assert page.eval("requests === 2 && !log.querySelector('.earlier')")
+    assert page.eval("[...log.querySelectorAll('.you:not(.queued)')].map(n=>Number(n.dataset.n))") == list(range(75))
+    assert page.eval("log.querySelectorAll('.you.queued').length === 32 && view.sent.length === 107")
+
+
 def test_older_turns_prepend_without_moving_the_reader_or_disturbing_a_live_reply(page):
     sid = long_session()
     page.eval(f'openSession("{sid}")')

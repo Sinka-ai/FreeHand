@@ -292,6 +292,7 @@ main { position: relative; display: flex; flex-direction: column; min-width: 0; 
 .head-tools { margin-left: auto; display: flex; align-items: center; gap: 4px; flex: none; }
 #menu { display: none; }
 #log { flex: 1; overflow-y: auto; padding: 20px 32px 32px; min-height: 0; }
+#log:has(> .earlier) { overscroll-behavior-y: none; }
 #log > .earlier { display: block; padding: 6px 12px; margin-bottom: 16px; border: 1px solid var(--hair);
   border-radius: 20px; color: var(--muted); font-size: 13px; background: transparent; }
 #log > .earlier:hover { background: var(--hover); color: var(--ink); }
