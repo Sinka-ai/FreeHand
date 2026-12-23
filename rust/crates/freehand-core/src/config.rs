@@ -226,6 +226,62 @@ pub const SERVICES: &[ServicePreset] = &[
         api_key_env: Some("MISTRAL_API_KEY"),
         default_model: "codestral-latest",
     },
+    ServicePreset {
+        id: "copilot",
+        name: "GitHub Copilot",
+        provider: "copilot",
+        api_base: "https://api.githubcopilot.com",
+        api_key_env: Some("COPILOT_GITHUB_TOKEN"),
+        default_model: "gpt-4.1",
+    },
+    ServicePreset {
+        id: "bedrock",
+        name: "Amazon Bedrock",
+        provider: "bedrock",
+        api_base: "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic",
+        api_key_env: Some("AWS_BEARER_TOKEN_BEDROCK"),
+        default_model: "global.anthropic.claude-opus-5-5",
+    },
+    ServicePreset {
+        id: "bedrock-openai",
+        name: "Bedrock (OpenAI API)",
+        provider: "bedrock-openai",
+        api_base: "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1",
+        api_key_env: Some("AWS_BEARER_TOKEN_BEDROCK"),
+        default_model: "openai.gpt-oss-120b-1:0",
+    },
+    ServicePreset {
+        id: "azure",
+        name: "Azure OpenAI",
+        provider: "azure",
+        api_base: "https://resource.openai.azure.com/openai/v1",
+        api_key_env: Some("AZURE_OPENAI_API_KEY"),
+        default_model: "gpt-6.1-sol",
+    },
+    ServicePreset {
+        id: "azure-claude",
+        name: "Azure Foundry Claude",
+        provider: "azure-claude",
+        api_base: "https://resource.services.ai.azure.com/anthropic",
+        api_key_env: Some("ANTHROPIC_FOUNDRY_API_KEY"),
+        default_model: "claude-opus-5-5",
+    },
+    ServicePreset {
+        id: "vertex",
+        name: "Google Vertex AI",
+        provider: "vertex",
+        api_base: "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/endpoints/openapi",
+        api_key_env: Some("GOOGLE_OAUTH_ACCESS_TOKEN"),
+        default_model: "google/gemini-4-neon",
+    },
+    ServicePreset {
+        id: "vertex-claude",
+        name: "Vertex AI Claude",
+        provider: "vertex-claude",
+        api_base: "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global",
+        api_key_env: Some("GOOGLE_OAUTH_ACCESS_TOKEN"),
+        default_model: "claude-opus-5-5",
+    },
 ];
 
 pub fn find_service(id: &str) -> Option<&'static ServicePreset> {
@@ -234,8 +290,11 @@ pub fn find_service(id: &str) -> Option<&'static ServicePreset> {
 
 pub fn default_model_for_provider(provider: &str) -> &'static str {
     match provider {
-        "anthropic" => "claude-opus-5-5",
-        "openai-responses" => "gpt-6.1-sol",
+        "anthropic" | "azure-claude" | "vertex-claude" => "claude-opus-5-5",
+        "bedrock" => "global.anthropic.claude-opus-5-5",
+        "bedrock-openai" => "openai.gpt-oss-120b-1:0",
+        "openai-responses" | "azure" => "gpt-6.1-sol",
+        "vertex" => "google/gemini-4-neon",
         "copilot" => "auto",
         _ => "gpt-4.1",
     }
@@ -246,6 +305,12 @@ pub fn default_api_base_for_provider(provider: &str) -> &'static str {
         "anthropic" => "https://api.anthropic.com",
         "openai-responses" => "https://api.openai.com/v1",
         "copilot" => "https://api.githubcopilot.com",
+        "bedrock" => "https://bedrock-runtime.us-east-1.amazonaws.com/anthropic",
+        "bedrock-openai" => "https://bedrock-runtime.us-east-1.amazonaws.com/openai/v1",
+        "azure" => "https://resource.openai.azure.com/openai/v1",
+        "azure-claude" => "https://resource.services.ai.azure.com/anthropic",
+        "vertex" => "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global/endpoints/openapi",
+        "vertex-claude" => "https://aiplatform.googleapis.com/v1/projects/my-project/locations/global",
         _ => "https://api.openai.com/v1",
     }
 }
@@ -371,28 +436,59 @@ pub fn icons_json() -> &'static Value {
 pub fn lookup_model_metadata(model: &str) -> ModelMetadata {
     let root = metadata_json();
     let clean = model.split('/').next_back().unwrap_or(model);
+
+    // Prefer synced ~/.freehand/models.json overrides if present
+    let synced_cache: Option<Value> = fs::read_to_string(freehand_home().join("models.json"))
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok());
+    let synced_entry = synced_cache
+        .as_ref()
+        .and_then(|c| c.get("models"))
+        .and_then(|m| m.get(model).or_else(|| m.get(clean)));
+
     let entry = root
         .get("models")
         .and_then(|m| m.get(model).or_else(|| m.get(clean)));
 
-    let context_window = entry
+    let context_window = synced_entry
         .and_then(|e| e.get("context_window"))
-        .and_then(|v| v.as_u64());
-    let max_output_tokens = entry
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            entry
+                .and_then(|e| e.get("context_window"))
+                .and_then(|v| v.as_u64())
+        });
+    let max_output_tokens = synced_entry
         .and_then(|e| e.get("max_output_tokens"))
-        .and_then(|v| v.as_u64());
+        .and_then(|v| v.as_u64())
+        .or_else(|| {
+            entry
+                .and_then(|e| e.get("max_output_tokens"))
+                .and_then(|v| v.as_u64())
+        });
 
     let mut efforts = Vec::new();
-    if let Some(eff_map) = root.get("efforts").and_then(|e| e.as_object()) {
-        for (_svc, models) in eff_map {
-            if let Some(s) = models
-                .get(model)
-                .or_else(|| models.get(clean))
-                .and_then(|v| v.as_str())
-            {
-                efforts = s.split_whitespace().map(|x| x.to_string()).collect();
-                break;
+    for eff_source in [
+        synced_cache.as_ref().and_then(|c| c.get("efforts")),
+        root.get("efforts"),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        if let Some(eff_map) = eff_source.as_object() {
+            for (_svc, models) in eff_map {
+                if let Some(s) = models
+                    .get(model)
+                    .or_else(|| models.get(clean))
+                    .and_then(|v| v.as_str())
+                {
+                    efforts = s.split_whitespace().map(|x| x.to_string()).collect();
+                    break;
+                }
             }
+        }
+        if !efforts.is_empty() {
+            break;
         }
     }
     if efforts.is_empty() {

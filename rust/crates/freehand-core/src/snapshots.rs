@@ -65,6 +65,30 @@ pub struct UndoOutcome {
     pub files: Vec<UndoFileAction>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RewindFilePreview {
+    pub path: String,
+    pub status: String,
+    pub kept: bool,
+    pub conflict: bool,
+    pub binary: bool,
+    pub added: usize,
+    pub deleted: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RewindCodeOutcome {
+    pub target_commit: String,
+    pub files: Vec<UndoFileAction>,
+    pub overwritten_conflicts: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct OverwrittenBackup {
+    before_commit: String,
+    paths: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct SnapshotManager {
     pub workdir: PathBuf,
@@ -548,6 +572,498 @@ impl SnapshotManager {
             Ok(None)
         }
     }
+
+    fn overwritten_backup_path(&self) -> PathBuf {
+        self.session_dir
+            .join(".state")
+            .join("overwritten_backup.json")
+    }
+
+    fn resolve_commit_for_turn(&self, target_turn_idx: usize) -> Result<String> {
+        let msgs_path = self.session_dir.join("messages.json");
+        if let Ok(raw) = fs::read_to_string(&msgs_path) {
+            if let Ok(msgs) = serde_json::from_str::<Vec<crate::session::MessageTurnIndex>>(&raw) {
+                if let Some(m) = msgs.get(target_turn_idx) {
+                    if let Some(ref c) = m.commit {
+                        if !c.trim().is_empty() {
+                            return Ok(c.clone());
+                        }
+                    }
+                }
+            }
+        }
+        let entries = self.load_entries();
+        if let Some(entry) = entries.get(target_turn_idx) {
+            return Ok(entry.commit.clone());
+        }
+        bail!("No saved file checkpoint found for turn index {target_turn_idx}.");
+    }
+
+    /// Previews what rewinding files back to `target_turn_idx` would do to each file
+    /// (preserving post-turn user edits via 3-way merge and flagging overlapping conflicts), without modifying disk.
+    pub fn rewind_preview(&self, target_turn_idx: usize) -> Result<Vec<RewindFilePreview>> {
+        let commit = self.resolve_commit_for_turn(target_turn_idx)?;
+        self.rewind_preview_commit(&commit)
+    }
+
+    /// Previews what rewinding files back to `target_commit` would do to each file.
+    pub fn rewind_preview_commit(&self, target_commit: &str) -> Result<Vec<RewindFilePreview>> {
+        let shadow = self.ensure_repo()?;
+        let entries = self.load_entries();
+        let at = entries
+            .iter()
+            .position(|e| e.commit == target_commit)
+            .ok_or_else(|| {
+                anyhow!("That file checkpoint is no longer in this session; only the conversation can go back.")
+            })?;
+
+        let (now_commit, steps) = self.plan_multi_turn_rewind(&shadow, &entries[at..])?;
+        let mut previews = Vec::with_capacity(steps.len());
+
+        for step in steps {
+            let now_blob = self.read_blob(&shadow, &now_commit, &step.path);
+            let target_blob = match &step.target {
+                PlannedTarget::Absent => None,
+                PlannedTarget::Commit { commit, .. } => {
+                    self.read_blob(&shadow, commit, &step.path)
+                }
+                PlannedTarget::Merged(bytes) => Some(bytes.clone()),
+            };
+
+            let status = match (&now_blob, &target_blob) {
+                (None, Some(_)) => "D", // deleted since checkpoint -> will come back
+                (Some(_), None) => "A", // added since checkpoint -> will be removed
+                _ => "M",
+            }
+            .to_string();
+
+            let binary = now_blob.as_ref().map(|b| b.contains(&0)).unwrap_or(false)
+                || target_blob
+                    .as_ref()
+                    .map(|b| b.contains(&0))
+                    .unwrap_or(false);
+            let (added, deleted) = if binary {
+                (0, 0)
+            } else {
+                count_line_deltas(
+                    now_blob.as_deref().unwrap_or(b""),
+                    target_blob.as_deref().unwrap_or(b""),
+                )
+            };
+
+            previews.push(RewindFilePreview {
+                path: step.path,
+                status,
+                kept: step.how == StepHow::Kept,
+                conflict: step.how == StepHow::Conflict,
+                binary,
+                added,
+                deleted,
+            });
+        }
+
+        Ok(previews)
+    }
+
+    /// Rewinds working-tree files back to `target_commit` across one or more turns, preserving unrelated
+    /// user edits via 3-way merge. Refuses on overlapping conflicts unless `force = true` (when `force = true`,
+    /// records a backup of overwritten user edits restorable via `put_back()`).
+    pub fn rewind_code_to(&self, target_commit: &str, force: bool) -> Result<RewindCodeOutcome> {
+        let shadow = self.ensure_repo()?;
+        let entries = self.load_entries();
+        let at = entries
+            .iter()
+            .position(|e| e.commit == target_commit)
+            .ok_or_else(|| {
+                anyhow!("That file checkpoint is no longer in this session; only the conversation can go back.")
+            })?;
+
+        let (now_commit, steps) = self.plan_multi_turn_rewind(&shadow, &entries[at..])?;
+        let conflicts: Vec<String> = steps
+            .iter()
+            .filter(|s| s.how == StepHow::Conflict)
+            .map(|s| s.path.clone())
+            .collect();
+
+        if !conflicts.is_empty() && !force {
+            bail!(
+                "{} changed after the agent edited {}, in the same places. Nothing was restored.",
+                conflicts.join(", "),
+                if conflicts.len() > 1 { "them" } else { "it" }
+            );
+        }
+
+        let mut actions = Vec::with_capacity(steps.len());
+        for step in steps {
+            match step.target {
+                PlannedTarget::Absent => {
+                    self.remove_file_and_empty_parents(&step.path)?;
+                    actions.push(UndoFileAction {
+                        status: "D".into(),
+                        path: step.path,
+                    });
+                }
+                PlannedTarget::Commit { commit, .. } => {
+                    let existed_now = self.blob_oid(&shadow, &now_commit, &step.path).is_some();
+                    let lit = format!(":(literal){}", step.path);
+                    self.run_git(&shadow, &["checkout", &commit, "--", &lit])?;
+                    actions.push(UndoFileAction {
+                        status: if existed_now { "M".into() } else { "A".into() },
+                        path: step.path,
+                    });
+                }
+                PlannedTarget::Merged(bytes) => {
+                    let target = self.workdir.join(&step.path);
+                    if let Some(parent) = target.parent() {
+                        fs::create_dir_all(parent)?;
+                    }
+                    fs::write(&target, bytes)?;
+                    actions.push(UndoFileAction {
+                        status: "K".into(),
+                        path: step.path,
+                    });
+                }
+            }
+        }
+
+        let backup_path = self.overwritten_backup_path();
+        if !conflicts.is_empty() {
+            let backup = OverwrittenBackup {
+                before_commit: now_commit,
+                paths: conflicts.clone(),
+            };
+            write_atomic_0600(&backup_path, &serde_json::to_vec_pretty(&backup)?)?;
+        } else if backup_path.exists() {
+            let _ = fs::remove_file(&backup_path);
+        }
+
+        self.save_entries(&entries[..at])?;
+        Ok(RewindCodeOutcome {
+            target_commit: target_commit.to_string(),
+            files: actions,
+            overwritten_conflicts: conflicts,
+        })
+    }
+
+    /// Reverts only the specified relative file `paths` back to the latest turn checkpoint,
+    /// keeping the session's checkpoints intact.
+    pub fn revert_specific_files(&self, paths: &[String]) -> Result<UndoOutcome> {
+        if paths.is_empty() {
+            bail!("No file paths specified to revert.");
+        }
+        let shadow = self.ensure_repo()?;
+        let entries = self.load_entries();
+        let last = entries
+            .last()
+            .ok_or_else(|| anyhow!("There is no checkpoint to restore these files from."))?;
+
+        for rel in paths {
+            validate_safe_rel_path(&self.workdir, rel)?;
+        }
+        let wanted: std::collections::HashSet<&str> = paths.iter().map(|s| s.as_str()).collect();
+        let now_commit = self.stage_and_commit(&shadow, "now")?;
+        let diff_out = String::from_utf8_lossy(&self.run_git(
+            &shadow,
+            &[
+                "diff",
+                "--name-status",
+                "--no-renames",
+                &last.commit,
+                &now_commit,
+            ],
+        )?)
+        .to_string();
+
+        let mut actions = Vec::new();
+        for line in diff_out.lines() {
+            let Some((st, rel_path)) = line.split_once('\t') else {
+                continue;
+            };
+            if !wanted.contains(rel_path) {
+                continue;
+            }
+            validate_safe_rel_path(&self.workdir, rel_path)?;
+            let code = st.chars().next().unwrap_or('M');
+            if code == 'A' {
+                self.remove_file_and_empty_parents(rel_path)?;
+                actions.push(UndoFileAction {
+                    status: "D".into(),
+                    path: rel_path.to_string(),
+                });
+            } else {
+                let lit = format!(":(literal){rel_path}");
+                self.run_git(&shadow, &["checkout", &last.commit, "--", &lit])?;
+                actions.push(UndoFileAction {
+                    status: if code == 'D' { "A".into() } else { "M".into() },
+                    path: rel_path.to_string(),
+                });
+            }
+        }
+
+        Ok(UndoOutcome {
+            label: last.label.clone(),
+            files: actions,
+        })
+    }
+
+    /// Restores user edits that were overwritten by a forced `rewind_code_to(..., true)`.
+    pub fn put_back(&self) -> Result<UndoOutcome> {
+        let shadow = self.ensure_repo()?;
+        let backup_path = self.overwritten_backup_path();
+        if !backup_path.is_file() {
+            bail!("There are no overwritten changes to put back.");
+        }
+        let raw = fs::read_to_string(&backup_path)?;
+        let backup: OverwrittenBackup =
+            serde_json::from_str(&raw).context("corrupt overwritten backup metadata")?;
+
+        let mut actions = Vec::new();
+        for rel in &backup.paths {
+            validate_safe_rel_path(&self.workdir, rel)?;
+            if self.blob_oid(&shadow, &backup.before_commit, rel).is_some() {
+                let existed = self.workdir.join(rel).exists();
+                let lit = format!(":(literal){rel}");
+                self.run_git(&shadow, &["checkout", &backup.before_commit, "--", &lit])?;
+                actions.push(UndoFileAction {
+                    status: if existed { "M".into() } else { "A".into() },
+                    path: rel.clone(),
+                });
+            } else {
+                self.remove_file_and_empty_parents(rel)?;
+                actions.push(UndoFileAction {
+                    status: "D".into(),
+                    path: rel.clone(),
+                });
+            }
+        }
+
+        let _ = fs::remove_file(&backup_path);
+        Ok(UndoOutcome {
+            label: "put back overwritten changes".into(),
+            files: actions,
+        })
+    }
+
+    fn remove_file_and_empty_parents(&self, rel: &str) -> Result<()> {
+        let target = self.workdir.join(rel);
+        if target.exists() || fs::symlink_metadata(&target).is_ok() {
+            let _ = fs::remove_file(&target);
+        }
+        let mut parent = target.parent();
+        while let Some(dir) = parent {
+            if dir == self.workdir {
+                break;
+            }
+            let is_empty = fs::read_dir(dir)
+                .ok()
+                .map(|mut it| it.next().is_none())
+                .unwrap_or(false);
+            if is_empty {
+                let _ = fs::remove_dir(dir);
+                parent = dir.parent();
+            } else {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn plan_multi_turn_rewind(
+        &self,
+        shadow: &Path,
+        slice: &[SnapshotEntry],
+    ) -> Result<(String, Vec<PlannedStep>)> {
+        if slice.is_empty() {
+            return Ok((String::new(), Vec::new()));
+        }
+        let now_commit = self.stage_and_commit(shadow, "before safe restore")?;
+        let mut owned_paths = std::collections::BTreeSet::new();
+
+        for entry in slice {
+            let end_c = entry.end.as_deref().unwrap_or(&now_commit);
+            let diff_out = String::from_utf8_lossy(&self.run_git(
+                shadow,
+                &["diff", "--name-status", "--no-renames", &entry.commit, end_c],
+            )?)
+            .to_string();
+            for line in diff_out.lines() {
+                if let Some((_, rel_path)) = line.split_once('\t') {
+                    validate_safe_rel_path(&self.workdir, rel_path)?;
+                    owned_paths.insert(rel_path.to_string());
+                }
+            }
+        }
+
+        let first_commit = &slice[0].commit;
+        let mut steps = Vec::new();
+
+        for path in owned_paths {
+            let now_oid = self.blob_oid(shadow, &now_commit, &path);
+            let mut cur_target = match &now_oid {
+                Some(oid) => PlannedTarget::Commit {
+                    commit: now_commit.clone(),
+                    oid: oid.clone(),
+                },
+                None => PlannedTarget::Absent,
+            };
+            let mut how = StepHow::Restore;
+
+            for entry in slice.iter().rev() {
+                let end_c = entry.end.as_deref().unwrap_or(&now_commit);
+                let before_oid = self.blob_oid(shadow, &entry.commit, &path);
+                let after_oid = self.blob_oid(shadow, end_c, &path);
+                if before_oid == after_oid {
+                    continue;
+                }
+
+                let matches_after = match (&cur_target, &after_oid) {
+                    (PlannedTarget::Absent, None) => true,
+                    (PlannedTarget::Commit { oid, .. }, Some(a_oid)) => oid == a_oid,
+                    (PlannedTarget::Merged(bytes), Some(_)) => self
+                        .read_blob(shadow, end_c, &path)
+                        .map(|ab| ab == *bytes)
+                        .unwrap_or(false),
+                    _ => false,
+                };
+
+                if matches_after {
+                    cur_target = match before_oid {
+                        Some(oid) => PlannedTarget::Commit {
+                            commit: entry.commit.clone(),
+                            oid,
+                        },
+                        None => PlannedTarget::Absent,
+                    };
+                    continue;
+                }
+
+                let cur_bytes = match &cur_target {
+                    PlannedTarget::Absent => None,
+                    PlannedTarget::Commit { commit, .. } => self.read_blob(shadow, commit, &path),
+                    PlannedTarget::Merged(b) => Some(b.clone()),
+                };
+                let after_bytes = self.read_blob(shadow, end_c, &path);
+                let before_bytes = self.read_blob(shadow, &entry.commit, &path);
+
+                let merged_opt = match (cur_bytes, after_bytes, before_bytes) {
+                    (Some(c), Some(a), Some(b))
+                        if !c.contains(&0) && !a.contains(&0) && !b.contains(&0) =>
+                    {
+                        self.merge_three_blobs(shadow, &c, &a, &b)?
+                    }
+                    _ => None,
+                };
+
+                if let Some(merged) = merged_opt {
+                    cur_target = PlannedTarget::Merged(merged);
+                    how = StepHow::Kept;
+                } else {
+                    how = StepHow::Conflict;
+                    cur_target = match self.blob_oid(shadow, first_commit, &path) {
+                        Some(oid) => PlannedTarget::Commit {
+                            commit: first_commit.clone(),
+                            oid,
+                        },
+                        None => PlannedTarget::Absent,
+                    };
+                    break;
+                }
+            }
+
+            let unchanged = match (&cur_target, &now_oid) {
+                (PlannedTarget::Absent, None) => true,
+                (PlannedTarget::Commit { oid, .. }, Some(n_oid)) => oid == n_oid,
+                (PlannedTarget::Merged(bytes), Some(_)) => self
+                    .read_blob(shadow, &now_commit, &path)
+                    .map(|nb| nb == *bytes)
+                    .unwrap_or(false),
+                _ => false,
+            };
+
+            if !unchanged {
+                steps.push(PlannedStep {
+                    path,
+                    how,
+                    target: cur_target,
+                });
+            }
+        }
+
+        Ok((now_commit, steps))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StepHow {
+    Restore,
+    Kept,
+    Conflict,
+}
+
+#[derive(Debug, Clone)]
+enum PlannedTarget {
+    Absent,
+    Commit { commit: String, oid: String },
+    Merged(Vec<u8>),
+}
+
+#[derive(Debug, Clone)]
+struct PlannedStep {
+    path: String,
+    how: StepHow,
+    target: PlannedTarget,
+}
+
+fn count_line_deltas(old_bytes: &[u8], new_bytes: &[u8]) -> (usize, usize) {
+    let old_text = String::from_utf8_lossy(old_bytes);
+    let new_text = String::from_utf8_lossy(new_bytes);
+    let old_lines: Vec<&str> = old_text.lines().collect();
+    let new_lines: Vec<&str> = new_text.lines().collect();
+
+    // Trim shared prefix and suffix, then count LCS on middle region
+    let mut prefix = 0usize;
+    while prefix < old_lines.len()
+        && prefix < new_lines.len()
+        && old_lines[prefix] == new_lines[prefix]
+    {
+        prefix += 1;
+    }
+    let mut old_end = old_lines.len();
+    let mut new_end = new_lines.len();
+    while old_end > prefix && new_end > prefix && old_lines[old_end - 1] == new_lines[new_end - 1] {
+        old_end -= 1;
+        new_end -= 1;
+    }
+
+    let a = &old_lines[prefix..old_end];
+    let b = &new_lines[prefix..new_end];
+    if a.is_empty() {
+        return (b.len(), 0);
+    }
+    if b.is_empty() {
+        return (0, a.len());
+    }
+    if a.len().saturating_mul(b.len()) > 4_000_000 {
+        return (b.len(), a.len());
+    }
+    let mut prev = vec![0usize; b.len() + 1];
+    let mut curr = vec![0usize; b.len() + 1];
+    for &line_a in a {
+        for (j, &line_b) in b.iter().enumerate() {
+            curr[j + 1] = if line_a == line_b {
+                prev[j] + 1
+            } else {
+                prev[j + 1].max(curr[j])
+            };
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    let lcs = prev[b.len()];
+    // Note: relative to checkpoint -> current working tree:
+    // lines present now (`a`) not in target (`b`) were added since checkpoint; lines in target (`b`) not now were deleted.
+    let added_since_cp = a.len().saturating_sub(lcs);
+    let deleted_since_cp = b.len().saturating_sub(lcs);
+    (added_since_cp, deleted_since_cp)
 }
 
 pub fn store_for_workdir(canon_workdir: &Path) -> PathBuf {

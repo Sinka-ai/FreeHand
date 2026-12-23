@@ -420,6 +420,32 @@ impl SessionHandle {
                         "at": at,
                     }));
                 }
+                "compaction" => {
+                    events.push(json!({
+                        "type": "compaction",
+                        "note": v.get("note").and_then(|s| s.as_str()).unwrap_or(""),
+                        "tokens_before": v.get("tokens_before").cloned().unwrap_or(Value::Null),
+                        "tokens_after": v.get("tokens_after").cloned().unwrap_or(Value::Null),
+                        "at": at,
+                    }));
+                }
+                "rewind" => {
+                    let keep_users = v.get("users").and_then(|u| u.as_u64()).unwrap_or(0) as usize;
+                    let user_indices: Vec<usize> = events
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(idx, e)| {
+                            if e.get("type").and_then(|t| t.as_str()) == Some("user") {
+                                Some(idx)
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    if keep_users < user_indices.len() {
+                        events.truncate(user_indices[keep_users]);
+                    }
+                }
                 "shell" => {
                     events.push(json!({
                         "type": "shell",
@@ -471,6 +497,79 @@ impl SessionHandle {
             &serde_json::to_vec_pretty(&list)?,
         )?;
         Ok(idx)
+    }
+
+    /// Rewinds the conversation history (`transcript.json`, `messages.json`, and `journal.jsonl`)
+    /// back to right before user turn `target_turn_idx`.
+    /// Returns `(original_user_prompt_text, remaining_transcript_items_count)`.
+    pub fn rewind_conversation(&mut self, target_turn_idx: usize) -> Result<(String, usize)> {
+        let mut messages = self.load_messages_index();
+        if target_turn_idx >= messages.len() {
+            bail!(
+                "turn index {} is out of range (session has {} recorded user turns)",
+                target_turn_idx,
+                messages.len()
+            );
+        }
+
+        let target = messages[target_turn_idx].clone();
+        let original_prompt = target.text.clone();
+        let mut tm = crate::transcript::TranscriptManager::load_or_init(&self.dir)?;
+
+        // Determine cut index: prefer `target.items` if still aligned, else locate matching user snippet
+        let snippet: String = original_prompt.trim().chars().take(200).collect();
+        let mut cut_idx = target.items.min(tm.items.len());
+        if !snippet.is_empty() {
+            let matching_positions: Vec<usize> = tm
+                .items
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, item)| {
+                    if item.get("role").and_then(|r| r.as_str()) == Some("user")
+                        && crate::transcript::extract_item_text(item).contains(&snippet)
+                    {
+                        Some(idx)
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            if !matching_positions.is_empty()
+                && !matching_positions
+                    .iter()
+                    .any(|&pos| pos >= target.items && pos <= target.items + 2)
+            {
+                cut_idx = matching_positions[target_turn_idx.min(matching_positions.len() - 1)];
+            }
+        }
+
+        tm.items.truncate(cut_idx);
+        tm.edited_pending = false;
+        tm.save(true)?;
+
+        messages.truncate(target_turn_idx);
+        write_atomic_0600(
+            &self.dir.join("messages.json"),
+            &serde_json::to_vec_pretty(&messages)?,
+        )?;
+
+        self.meta.last_context_tokens = if tm.items.is_empty() {
+            0
+        } else {
+            tm.estimated_tokens()
+        };
+        self.save_meta()?;
+
+        self.append_journal(
+            "rewind",
+            self.meta.turn,
+            json!({
+                "users": target_turn_idx,
+                "items": cut_idx,
+            }),
+        );
+
+        Ok((original_prompt, cut_idx))
     }
 
     pub fn updated_ts(&self) -> f64 {

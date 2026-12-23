@@ -1,12 +1,22 @@
 use crate::assets::{lookup_static_asset, render_index_html};
-use crate::controller::{describe_service_and_account, ControllerHub, SessionController};
+use crate::controller::{
+    build_rich_history, decode_base64_image_payload, describe_service_and_account,
+    is_valid_picture_filename, paginate_session_history, picture_mime_from_filename, ControllerHub,
+    SessionController,
+};
+use crate::html_preview::{is_html_file, HtmlPreviewHub};
 use crate::security::{
     api_error, apply_security_headers, bad_host_response, SecurityGate, TICKET_TTL,
 };
 use crate::workbench::{
-    execute_git_action, git_branch_for_dir, git_detailed_json, git_diff_file_json,
-    git_summary_json, list_directory_items, search_project_files, DesktopBridge, TerminalHub,
-    WorkbenchStateStore,
+    cleanup_workspace, compute_connection_credential, config_problem, connection_models,
+    connections_overview, create_new_worktree, disk_free_bytes, execute_git_action,
+    get_advanced_settings, get_project_scripts, git_branch_for_dir, git_commit_patch_json,
+    git_detailed_json, git_diff_file_json, git_summary_json, list_directory_items,
+    list_user_skills, list_workspaces, load_trashed_sessions, materialize_connections,
+    mutate_connection, mutate_user_skill, open_in_editor, parse_csv_rows, read_csv_preview,
+    repair_config, save_advanced_settings, save_as_or_promote, save_project_scripts,
+    search_project_files, DesktopBridge, TerminalHub, WorkbenchApiError, WorkbenchStateStore,
 };
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
@@ -21,7 +31,15 @@ use freehand_core::auth::{
 use freehand_core::config::{
     default_api_base_for_provider, default_model_for_provider, find_git_root, find_service,
     freehand_home, lookup_model_icon_slug, lookup_model_metadata, lookup_model_svg, UserConfig,
-    SERVICES,
+};
+use freehand_core::export::{export_session_html, export_session_markdown};
+use freehand_core::mcp::{
+    add_mcp_server, get_mcp_server, list_mcp_servers, list_mcp_tools, remove_mcp_server,
+    McpServerConfig,
+};
+use freehand_core::oauth::{
+    logout_chatgpt_oauth, start_chatgpt_oauth_flow, ChatGptOAuthOptions, OAuthFlowHandle,
+    OAuthFlowStatus,
 };
 use freehand_core::prompt::discover_skills;
 use freehand_core::session::{
@@ -35,15 +53,21 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::{Command as StdCommand, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
+
+const MAX_ATTACHED_IMAGES: usize = 10;
+const MAX_IMAGE_BYTES: usize = 4_000_000;
 
 pub struct AppState {
     pub security: SecurityGate,
     pub hub: ControllerHub,
     pub workbench_state: WorkbenchStateStore,
     pub terminals: TerminalHub,
+    pub html_previews: HtmlPreviewHub,
+    pub oauth_flow: std::sync::Mutex<Option<OAuthFlowHandle>>,
     pub launch_cwd: PathBuf,
     pub started_at: f64,
     pub build_id: String,
@@ -68,10 +92,20 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/settings", get(handle_get_settings))
         .route("/api/search", get(handle_search))
         .route("/api/files", get(handle_files))
+        .route("/api/mcp/{name}/tools", get(handle_mcp_tools))
         // Session GET routes
         .route("/api/sessions/{sid}", get(handle_get_session))
         .route("/api/sessions/{sid}/events", get(handle_session_events))
+        .route("/api/sessions/{sid}/images/{name}", get(handle_session_image))
+        .route(
+            "/api/sessions/{sid}/queued-images/{name}",
+            get(handle_session_queued_image),
+        )
         .route("/api/sessions/{sid}/changes", get(handle_session_changes))
+        .route(
+            "/api/sessions/{sid}/rewind-preview",
+            get(handle_session_rewind_preview),
+        )
         .route("/api/sessions/{sid}/context", get(handle_session_context))
         .route("/api/sessions/{sid}/models", get(handle_session_models))
         .route("/api/sessions/{sid}/export", get(handle_session_export))
@@ -80,8 +114,11 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/api/sessions/{sid}/file", get(handle_raw_file))
         .route("/api/sessions/{sid}/pdf", get(handle_pdf_file))
         .route("/api/sessions/{sid}/download", get(handle_download_file))
-        // Workbench GET routes
-        .route("/api/workbench/{action}", get(handle_workbench_get).post(handle_workbench_post))
+        // Workbench GET & POST routes
+        .route(
+            "/api/workbench/{action}",
+            get(handle_workbench_get).post(handle_workbench_post),
+        )
         // Core POST routes
         .route("/api/model-icons", post(handle_post_model_icons))
         .route("/api/shutdown", post(handle_shutdown))
@@ -96,15 +133,30 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Session POST routes
         .route("/api/sessions/{sid}/message", post(handle_session_message))
         .route("/api/sessions/{sid}/shell", post(handle_session_shell))
-        .route("/api/sessions/{sid}/interrupt", post(handle_session_interrupt))
+        .route(
+            "/api/sessions/{sid}/interrupt",
+            post(handle_session_interrupt),
+        )
         .route("/api/sessions/{sid}/undo", post(handle_session_undo))
+        .route("/api/sessions/{sid}/rewind", post(handle_session_rewind))
+        .route(
+            "/api/sessions/{sid}/revert-files",
+            post(handle_session_revert_files),
+        )
+        .route(
+            "/api/sessions/{sid}/put-back",
+            post(handle_session_put_back),
+        )
         .route("/api/sessions/{sid}/flag", post(handle_session_flag))
         .route("/api/sessions/{sid}/branch", post(handle_session_branch))
         .route("/api/sessions/{sid}/delete", post(handle_session_delete))
         .route("/api/sessions/{sid}/config", post(handle_session_config))
         .route("/api/sessions/{sid}/title", post(handle_session_title))
         .route("/api/sessions/{sid}/unqueue", post(handle_session_unqueue))
-        .route("/api/sessions/{sid}/suggestion", post(handle_session_suggestion))
+        .route(
+            "/api/sessions/{sid}/suggestion",
+            post(handle_session_suggestion),
+        )
         .route("/api/sessions/{sid}/file-action", post(handle_file_action))
         // Desktop Tauri v2 same-origin bridge routes
         .route("/api/desktop/events", get(handle_desktop_events))
@@ -113,6 +165,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/{asset}", get(handle_static_asset))
         .layer(DefaultBodyLimit::max(64_000_000))
         .with_state(state)
+}
+
+fn workbench_err_response(err: WorkbenchApiError) -> Response {
+    api_error(err.status, &err.code, err.message)
 }
 
 async fn handle_index(
@@ -175,12 +231,7 @@ async fn handle_model_icon_svg(
     }
     let slug = slug_file.strip_suffix(".svg").unwrap_or(&slug_file);
     if let Some(svg) = lookup_model_svg(slug) {
-        let mut resp = (
-            StatusCode::OK,
-            [("Content-Type", "image/svg+xml")],
-            svg,
-        )
-            .into_response();
+        let mut resp = (StatusCode::OK, [("Content-Type", "image/svg+xml")], svg).into_response();
         apply_security_headers(resp.headers_mut(), false);
         resp.headers_mut().insert(
             "Cache-Control",
@@ -261,7 +312,7 @@ async fn handle_ping(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Res
     json_ok(json!({
         "build": st.build_id,
         "version": VERSION,
-        "busy": st.hub.any_busy(),
+        "busy": st.hub.any_busy() || st.terminals.any_running(),
         "pid": std::process::id(),
     }))
 }
@@ -276,7 +327,10 @@ async fn handle_state(
     }
 
     let user_cfg = UserConfig::load();
-    let no_proj = q.get("no_project").map(|v| v == "1" || v == "true").unwrap_or(false);
+    let no_proj = q
+        .get("no_project")
+        .map(|v| v == "1" || v == "true")
+        .unwrap_or(false);
     let resolved_cwd: Option<PathBuf> = if no_proj {
         None
     } else if let Some(c) = q.get("cwd").filter(|s| !s.trim().is_empty()) {
@@ -292,7 +346,6 @@ async fn handle_state(
     let mut no_project_archived = 0usize;
     let mut by_project: BTreeMap<String, (Vec<Value>, usize)> = BTreeMap::new();
 
-    // Seed trusted/configured projects so empty projects still appear in sidebar
     for p in user_cfg.projects.keys() {
         by_project.entry(p.clone()).or_insert_with(|| (Vec::new(), 0));
     }
@@ -390,6 +443,14 @@ async fn handle_state(
     scope_hasher.update(format!("{provider}:{api_base}").as_bytes());
     let models_scope = hex::encode(scope_hasher.finalize())[..16].to_string();
 
+    let (active_conn, profiles) = materialize_connections(&user_cfg);
+    let mut connection_names = Map::new();
+    for (cid, prof) in &profiles {
+        if let Some(n) = prof.get("name").and_then(|v| v.as_str()) {
+            connection_names.insert(cid.clone(), Value::String(n.to_string()));
+        }
+    }
+
     let trust = resolved_cwd
         .as_ref()
         .and_then(|c| user_cfg.is_project_trusted(c));
@@ -412,14 +473,14 @@ async fn handle_state(
         },
         "home": freehand_home().to_string_lossy(),
         "sessions": current_sessions,
-        "image_input_max": 10,
-        "image_max_bytes": 4_000_000,
+        "image_input_max": MAX_ATTACHED_IMAGES,
+        "image_max_bytes": MAX_IMAGE_BYTES,
         "model": model,
         "reasoning_effort": effort,
         "models_scope": models_scope,
         "service": service_name,
-        "connection": "current",
-        "connection_names": {},
+        "connection": active_conn,
+        "connection_names": connection_names,
         "projects": project_groups,
         "projects_total": project_groups.len(),
         "pinned": pinned,
@@ -434,10 +495,21 @@ async fn handle_state(
     }))
 }
 
-async fn handle_models(State(st): State<Arc<AppState>>, headers: HeaderMap) -> Response {
+async fn handle_models(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
     if let Err(resp) = st.security.verify_get_api(&headers, "/api/models", None) {
         return resp;
     }
+    if let Some(cid) = q.get("connection").filter(|s| !s.is_empty()) {
+        return match connection_models(cid, curated_models_for_provider) {
+            Ok(v) => json_ok(v),
+            Err(e) => workbench_err_response(e),
+        };
+    }
+
     let user_cfg = UserConfig::load();
     let provider = user_cfg
         .provider
@@ -466,25 +538,123 @@ async fn handle_sidebar(
     if let Err(resp) = st.security.verify_get_api(&headers, "/api/sidebar", None) {
         return resp;
     }
-    let query = q.get("q").map(|s| s.to_lowercase()).unwrap_or_default();
-    let rows: Vec<Value> = list_all_sessions()
+    let query = q
+        .get("q")
+        .map(|s| s.trim().to_lowercase())
+        .unwrap_or_default();
+    let kind = q.get("kind").map(|s| s.as_str());
+    let offset = q
+        .get("offset")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(0);
+    let pages = q
+        .get("pages")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    let limit = pages * 60;
+
+    if kind == Some("projects") {
+        let user_cfg = UserConfig::load();
+        let mut by_proj: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+        for p in user_cfg.projects.keys() {
+            by_proj.entry(p.clone()).or_insert((0, 0));
+        }
+        for s in list_all_sessions() {
+            if let Some(proj) = s.record.project {
+                let entry = by_proj.entry(proj).or_insert((0, 0));
+                if s.record.archived {
+                    entry.1 += 1;
+                } else {
+                    entry.0 += 1;
+                }
+            }
+        }
+        let all_rows: Vec<Value> = by_proj
+            .into_iter()
+            .map(|(path_str, (cnt, arch))| {
+                let p = Path::new(&path_str);
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| path_str.clone());
+                json!({
+                    "name": name,
+                    "path": path_str,
+                    "count": cnt,
+                    "missing": !p.is_dir(),
+                    "archived": arch,
+                })
+            })
+            .collect();
+        let total = all_rows.len();
+        let matched: Vec<Value> = all_rows
+            .into_iter()
+            .filter(|r| {
+                query.is_empty()
+                    || r.get("name")
+                        .and_then(|n| n.as_str())
+                        .unwrap_or("")
+                        .to_lowercase()
+                        .contains(&query)
+            })
+            .collect();
+        let matches = matched.len();
+        let page: Vec<Value> = matched.into_iter().skip(offset).take(limit).collect();
+        return json_ok(json!({
+            "rows": page,
+            "total": total,
+            "matches": matches,
+        }));
+    }
+
+    let filter_proj: Option<Option<&str>> = match kind {
+        Some("conversations") => Some(None),
+        Some("sessions") => Some(q.get("path").map(|s| s.as_str())),
+        _ => None,
+    };
+
+    let all_rows: Vec<Value> = list_all_sessions()
         .into_iter()
         .filter(|s| {
-            !s.record.archived
-                && (query.is_empty()
-                    || s.record.title.to_lowercase().contains(&query)
-                    || s.id.to_lowercase().contains(&query))
+            if s.record.archived {
+                return false;
+            }
+            match filter_proj {
+                Some(None) => s.record.project.is_none(),
+                Some(Some(tp)) => s.record.project.as_deref() == Some(tp),
+                None => true,
+            }
         })
         .map(|s| {
             let busy = st.hub.is_busy(&s.id);
             session_to_row(&s, busy)
         })
         .collect();
-    let count = rows.len();
+
+    let total = all_rows.len();
+    let matched: Vec<Value> = all_rows
+        .into_iter()
+        .filter(|r| {
+            query.is_empty()
+                || r.get("title")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&query)
+                || r.get("id")
+                    .and_then(|t| t.as_str())
+                    .unwrap_or("")
+                    .to_lowercase()
+                    .contains(&query)
+        })
+        .collect();
+    let matches = matched.len();
+    let page: Vec<Value> = matched.into_iter().skip(offset).take(limit).collect();
     json_ok(json!({
-        "rows": rows,
-        "total": count,
-        "matches": count,
+        "rows": page,
+        "total": total,
+        "matches": matches,
     }))
 }
 
@@ -529,10 +699,12 @@ async fn handle_commands(
         .unwrap_or_else(|| st.launch_cwd.clone());
     let mut cmds = vec![
         json!({"name": "undo", "description": "Revert file changes from the last turn", "kind": "builtin"}),
+        json!({"name": "rewind", "description": "Go back to before an earlier message", "kind": "builtin"}),
         json!({"name": "new", "description": "Start a new conversation", "kind": "builtin"}),
         json!({"name": "model", "description": "Switch active model", "kind": "builtin"}),
         json!({"name": "effort", "description": "Change reasoning effort", "kind": "builtin"}),
         json!({"name": "fork", "description": "Branch this conversation", "kind": "builtin"}),
+        json!({"name": "export", "description": "Save this conversation as HTML or Markdown", "kind": "builtin"}),
         json!({"name": "status", "description": "Show session status and credentials", "kind": "builtin"}),
     ];
     for sk in discover_skills(&cwd, true) {
@@ -557,10 +729,46 @@ async fn handle_get_settings(
         .get("cwd")
         .map(PathBuf::from)
         .unwrap_or_else(|| st.launch_cwd.clone());
-    json_ok(build_settings_json(&cwd))
+    json_ok(build_settings_json(&st, &cwd))
 }
 
-fn build_settings_json(cwd: &Path) -> Value {
+fn build_signin_status_json(st: &AppState) -> Value {
+    let guard = st.oauth_flow.lock().unwrap();
+    let Some(ref handle) = *guard else {
+        return json!({
+            "url": null,
+            "error": null,
+            "done": null,
+            "code": null,
+            "service": null,
+        });
+    };
+    match handle.poll_status() {
+        OAuthFlowStatus::Pending => json!({
+            "url": handle.auth_url,
+            "error": null,
+            "done": false,
+            "code": null,
+            "service": "chatgpt",
+        }),
+        OAuthFlowStatus::Completed(_) => json!({
+            "url": handle.auth_url,
+            "error": null,
+            "done": true,
+            "code": null,
+            "service": "chatgpt",
+        }),
+        OAuthFlowStatus::Failed { error } => json!({
+            "url": handle.auth_url,
+            "error": error,
+            "done": false,
+            "code": null,
+            "service": "chatgpt",
+        }),
+    }
+}
+
+fn build_settings_json(st: &AppState, cwd: &Path) -> Value {
     let user_cfg = UserConfig::load();
     let provider = user_cfg
         .provider
@@ -582,42 +790,49 @@ fn build_settings_json(cwd: &Path) -> Value {
             })
         })
         .collect();
-    let mcp: Vec<Value> = user_cfg
-        .mcp_servers
-        .iter()
-        .map(|(name, v)| {
-            let url = v.get("url").and_then(|u| u.as_str());
+    let mcp: Vec<Value> = list_mcp_servers()
+        .into_iter()
+        .map(|srv| {
             json!({
-                "name": name,
-                "target": url.unwrap_or("command"),
-                "kind": if url.is_some() { "url" } else { "command" },
+                "name": srv.name,
+                "target": srv.target,
+                "kind": if srv.transport == "http" { "url" } else { "command" },
             })
         })
         .collect();
+
+    let (active_cid, profiles) = materialize_connections(&user_cfg);
+    let active_prof = profiles.get(&active_cid);
+    let conn_name = active_prof
+        .and_then(|p| p.get("name"))
+        .and_then(|v| v.as_str())
+        .map(|s| Value::String(s.to_string()))
+        .unwrap_or(Value::Null);
+    let conn_cfg = active_prof
+        .and_then(|p| p.get("config"))
+        .and_then(|c| c.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let conn_cred = compute_connection_credential(&conn_cfg);
+
     let home = freehand_home();
-    let instructions = fs::read_to_string(home.join("AGENTS.md")).ok();
+    let agents_md = home.join("AGENTS.md");
+    let instructions = if agents_md.is_file() {
+        Some(agents_md.to_string_lossy().to_string())
+    } else {
+        None
+    };
 
     json!({
         "credentials": creds,
-        "signin": {
-            "url": null,
-            "error": null,
-            "done": null,
-            "code": null,
-            "service": null,
-        },
+        "signin": build_signin_status_json(st),
         "provider": provider,
         "model": model,
         "current": model,
-        "gateway": false,
+        "gateway": conn_cfg.contains_key("gateway"),
         "api_base": user_cfg.api_base,
-        "connection_name": null,
-        "connection_credential": {
-            "source": "auto",
-            "variable": user_cfg.api_key_env.clone().unwrap_or_default(),
-            "ready": creds.iter().any(|c| c.present),
-            "saved": true,
-        },
+        "connection_name": conn_name,
+        "connection_credential": conn_cred,
         "values": {
             "show_thinking": user_cfg.show_thinking.unwrap_or_else(|| "titles".into()),
             "web_theme": user_cfg.web_theme.unwrap_or_else(|| "dark".into()),
@@ -645,14 +860,46 @@ async fn handle_search(
     if let Err(resp) = st.security.verify_get_api(&headers, "/api/search", None) {
         return resp;
     }
-    let term = q.get("q").map(|s| s.to_lowercase()).unwrap_or_default();
+    let term = q
+        .get("q")
+        .map(|s| s.trim().to_lowercase())
+        .unwrap_or_default();
     let mut hits = Vec::new();
     if !term.is_empty() {
         for s in list_all_sessions() {
-            if s.record.title.to_lowercase().contains(&term) {
-                let mut r = session_to_row(&s, st.hub.is_busy(&s.id));
-                r["line"] = json!(s.record.title);
-                hits.push(r);
+            if hits.len() >= 40 {
+                break;
+            }
+            let mut row = session_to_row(&s, st.hub.is_busy(&s.id));
+            let proj_str = row
+                .get("project")
+                .and_then(|p| p.as_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if s.record.title.to_lowercase().contains(&term) || proj_str.contains(&term) {
+                row["line"] = json!(s.record.title);
+                hits.push(row);
+                continue;
+            }
+            let j_path = s.dir.join("log").join("journal.jsonl");
+            if let Ok(raw) = fs::read_to_string(&j_path) {
+                if raw.to_lowercase().contains(&term) {
+                    let matched_line = build_rich_history(&s.dir).into_iter().find_map(|ev| {
+                        let ty = ev.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                        if matches!(ty, "user" | "assistant") {
+                            let txt = ev.get("text").and_then(|t| t.as_str())?;
+                            txt.lines()
+                                .find(|ln| ln.to_lowercase().contains(&term))
+                                .map(|ln| ln.trim().chars().take(120).collect::<String>())
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some(line) = matched_line {
+                        row["line"] = json!(line);
+                        hits.push(row);
+                    }
+                }
             }
         }
     }
@@ -676,10 +923,52 @@ async fn handle_files(
     json_ok(json!({ "files": files }))
 }
 
+async fn handle_mcp_tools(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    let req_path = format!("/api/mcp/{name}/tools");
+    if let Err(resp) = st.security.verify_get_api(&headers, &req_path, None) {
+        return resp;
+    }
+    if get_mcp_server(&name).is_err() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "No such MCP server.");
+    }
+    match list_mcp_tools(&name, 30).await {
+        Ok(tools) => {
+            let formatted: Vec<Value> = tools
+                .into_iter()
+                .map(|t| {
+                    let desc: String = t
+                        .description
+                        .unwrap_or_default()
+                        .trim()
+                        .chars()
+                        .take(400)
+                        .collect();
+                    json!({
+                        "name": t.name,
+                        "description": desc,
+                        "inputSchema": t.input_schema,
+                    })
+                })
+                .collect();
+            json_ok(json!({ "tools": formatted }))
+        }
+        Err(e) => api_error(
+            StatusCode::BAD_GATEWAY,
+            "mcp_error",
+            format!("{name}: {e}"),
+        ),
+    }
+}
+
 async fn handle_get_session(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
     AxumPath(sid): AxumPath<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let path_str = format!("/api/sessions/{sid}");
     if let Err(resp) = st.security.verify_get_api(&headers, &path_str, None) {
@@ -688,27 +977,128 @@ async fn handle_get_session(
     let Ok(ctrl) = st.hub.get_or_load(&sid) else {
         return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
     };
-    let (history, seq, state_val) = {
-        let g = ctrl.inner.lock().unwrap();
-        let h = g.session.read_journal_history();
-        (h, g.seq, crate::controller::build_controller_state(&g))
+
+    let mode = q.get("history").map(|s| s.as_str());
+    let before = if matches!(mode, Some("recent" | "sent")) {
+        q.get("before").map(|s| s.as_str())
+    } else {
+        None
     };
+
+    let (sess_dir, seq, said, state_val) = {
+        let g = ctrl.inner.lock().unwrap();
+        (
+            g.session.dir.clone(),
+            g.seq,
+            g.said.clone(),
+            crate::controller::build_controller_state(&g),
+        )
+    };
+
+    let page = match paginate_session_history(&sess_dir, mode, before) {
+        Ok(p) => p,
+        Err((code, err_code, msg)) => return api_error(code, err_code, msg),
+    };
+
+    if before.filter(|s| !s.trim().is_empty()).is_some() || mode == Some("sent") {
+        return json_ok(page);
+    }
+
     let scope = format!("/api/sessions/{}/", ctrl.id);
     let ticket = st
         .security
         .mint_or_renew_ticket(&scope, None)
         .unwrap_or_default();
 
-    json_ok(json!({
-        "state": state_val,
-        "history": history,
-        "previews": [],
-        "older": null,
-        "said": "",
-        "seq": seq,
-        "asset_ticket": ticket,
-        "asset_ticket_expires_in": TICKET_TTL.as_secs_f64(),
-    }))
+    let mut out = Map::new();
+    out.insert("state".into(), state_val);
+    if let Some(obj) = page.as_object() {
+        for (k, v) in obj {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out.insert("said".into(), Value::String(said));
+    out.insert("seq".into(), json!(seq));
+    out.insert("asset_ticket".into(), Value::String(ticket));
+    out.insert(
+        "asset_ticket_expires_in".into(),
+        json!(TICKET_TTL.as_secs_f64()),
+    );
+    json_ok(Value::Object(out))
+}
+
+async fn handle_session_image(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((sid, name)): AxumPath<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let req_path = format!("/api/sessions/{sid}/images/{name}");
+    if let Err(resp) = st.security.verify_get_api(
+        &headers,
+        &req_path,
+        q.get("ticket").map(|s| s.as_str()),
+    ) {
+        return resp;
+    }
+    serve_stored_session_picture(&st, &sid, &name, false)
+}
+
+async fn handle_session_queued_image(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath((sid, name)): AxumPath<(String, String)>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let req_path = format!("/api/sessions/{sid}/queued-images/{name}");
+    if let Err(resp) = st.security.verify_get_api(
+        &headers,
+        &req_path,
+        q.get("ticket").map(|s| s.as_str()),
+    ) {
+        return resp;
+    }
+    serve_stored_session_picture(&st, &sid, &name, true)
+}
+
+fn serve_stored_session_picture(
+    st: &AppState,
+    sid: &str,
+    name: &str,
+    queued: bool,
+) -> Response {
+    if !is_valid_picture_filename(name) {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "No such image.");
+    }
+    let Some(mime) = picture_mime_from_filename(name) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "No such image.");
+    };
+    let Ok(ctrl) = st.hub.get_or_load(sid) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found.");
+    };
+    let sess_dir = ctrl.inner.lock().unwrap().session.dir.clone();
+    let img_path = if queued {
+        sess_dir
+            .join(".state")
+            .join("queue")
+            .join("images")
+            .join(name)
+    } else {
+        sess_dir.join("images").join(name)
+    };
+    let Ok(bytes) = fs::read(&img_path) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "No such image.");
+    };
+    let mut resp = Response::new(Body::from(bytes));
+    *resp.status_mut() = StatusCode::OK;
+    apply_security_headers(resp.headers_mut(), false);
+    resp.headers_mut()
+        .insert("Content-Type", HeaderValue::from_static(mime));
+    resp.headers_mut().insert(
+        "Cache-Control",
+        HeaderValue::from_static("private, max-age=86400"),
+    );
+    resp
 }
 
 async fn handle_session_events(
@@ -777,10 +1167,7 @@ async fn handle_session_events(
     resp
 }
 
-fn build_sse_handshake(
-    ctrl: &Arc<SessionController>,
-    after: Option<u64>,
-) -> (Vec<String>, u64) {
+fn build_sse_handshake(ctrl: &Arc<SessionController>, after: Option<u64>) -> (Vec<String>, u64) {
     let g = ctrl.inner.lock().unwrap();
     let current_seq = g.seq;
     let st = crate::controller::build_controller_state(&g);
@@ -813,7 +1200,7 @@ fn build_sse_handshake(
                 }
                 (frames, current_seq)
             } else {
-                let history = g.session.read_journal_history();
+                let history = build_rich_history(&g.session.dir);
                 let hello = json!({
                     "type": "hello",
                     "resumed": false,
@@ -823,7 +1210,7 @@ fn build_sse_handshake(
                         "history": history,
                         "previews": [],
                         "older": null,
-                        "said": "",
+                        "said": g.said,
                         "seq": current_seq,
                     }
                 });
@@ -862,6 +1249,70 @@ async fn handle_session_changes(
         )
         .unwrap_or_default();
     json_ok(serde_json::to_value(report).unwrap_or_else(|_| json!({ "files": [], "patch": "" })))
+}
+
+async fn handle_session_rewind_preview(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(sid): AxumPath<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> Response {
+    let req_path = format!("/api/sessions/{sid}/rewind-preview");
+    if let Err(resp) = st.security.verify_get_api(&headers, &req_path, None) {
+        return resp;
+    }
+    let Ok(ctrl) = st.hub.get_or_load(&sid) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
+    };
+    let Some(turn_n) = q.get("n").and_then(|s| s.parse::<usize>().ok()) else {
+        return api_error(
+            StatusCode::CONFLICT,
+            "refused",
+            "There is no such message to go back to.",
+        );
+    };
+
+    let (workdir, snaps, msgs_len) = {
+        let g = ctrl.inner.lock().unwrap();
+        if g.busy {
+            return api_error(
+                StatusCode::CONFLICT,
+                "refused",
+                "This waits until the model is done.",
+            );
+        }
+        let wd = PathBuf::from(&g.session.config.workdir);
+        let sm = SnapshotManager::new(&wd, &g.session.dir, &g.session.id);
+        let mlen = g.session.load_messages_index().len();
+        (wd, sm, mlen)
+    };
+
+    if turn_n >= msgs_len {
+        return api_error(
+            StatusCode::CONFLICT,
+            "refused",
+            "There is no such message to go back to.",
+        );
+    }
+    if st.hub.any_busy_in_workdir(&workdir, Some(&ctrl.id)) {
+        return json_ok(json!({
+            "files": [],
+            "off": "Another conversation is working in this folder. Only the conversation will be undone.",
+        }));
+    }
+    if let Some(reason) = snaps.disabled_reason {
+        return json_ok(json!({
+            "files": [],
+            "off": reason,
+        }));
+    }
+    match snaps.rewind_preview(turn_n) {
+        Ok(files) => json_ok(json!({ "files": files })),
+        Err(e) => json_ok(json!({
+            "files": [],
+            "off": e.to_string(),
+        })),
+    }
 }
 
 async fn handle_session_context(
@@ -934,6 +1385,7 @@ async fn handle_session_export(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
     AxumPath(sid): AxumPath<String>,
+    Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let req_path = format!("/api/sessions/{sid}/export");
     if let Err(resp) = st.security.verify_get_api(&headers, &req_path, None) {
@@ -942,44 +1394,63 @@ async fn handle_session_export(
     let Ok(ctrl) = st.hub.get_or_load(&sid) else {
         return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
     };
-    let (title, history) = {
-        let g = ctrl.inner.lock().unwrap();
+    let session = ctrl.inner.lock().unwrap().session.clone();
+    let is_md = q.get("format").map(|f| f.as_str()) == Some("md");
+
+    let (body, content_type, ext) = if is_md {
         (
-            g.session.record.title.clone(),
-            g.session.read_journal_history(),
+            export_session_markdown(&session),
+            "text/markdown; charset=utf-8",
+            "md",
+        )
+    } else {
+        (
+            export_session_html(&session),
+            "text/html; charset=utf-8",
+            "html",
         )
     };
-    let mut md = format!("# {}\n\n", if title.is_empty() { &sid } else { &title });
-    for ev in history {
-        match ev.get("type").and_then(|t| t.as_str()).unwrap_or("") {
-            "user" => {
-                md.push_str("## User\n\n");
-                md.push_str(ev.get("text").and_then(|t| t.as_str()).unwrap_or(""));
-                md.push_str("\n\n");
-            }
-            "assistant" => {
-                md.push_str("## Freehand\n\n");
-                md.push_str(ev.get("text").and_then(|t| t.as_str()).unwrap_or(""));
-                md.push_str("\n\n");
-            }
-            "tool" => {
-                let cmd = ev
-                    .get("args")
-                    .and_then(|a| a.get("command"))
-                    .and_then(|c| c.as_str())
-                    .unwrap_or("");
-                md.push_str(&format!("```bash\n$ {cmd}\n```\n\n"));
-            }
-            _ => {}
-        }
-    }
-    let mut resp = (
-        StatusCode::OK,
-        [("Content-Type", "text/markdown; charset=utf-8")],
-        md,
-    )
-        .into_response();
+
+    let clean_title: String = session
+        .record
+        .title
+        .chars()
+        .filter(|c| !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') && (*c as u32) >= 32)
+        .map(|c| if c.is_whitespace() || c == '.' { '-' } else { c })
+        .take(80)
+        .collect::<String>()
+        .trim_matches(|c| c == '-' || c == '_')
+        .to_string();
+
+    let ascii_slug: String = clean_title
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect::<String>()
+        .trim_matches(|c| c == '-' || c == '_')
+        .to_string();
+
+    let plain = if ascii_slug.is_empty() {
+        &session.id
+    } else {
+        &ascii_slug
+    };
+    let wide_name = if clean_title.is_empty() {
+        format!("freehand-{}.{ext}", session.id)
+    } else {
+        format!("freehand-{clean_title}.{ext}")
+    };
+    let wide_encoded = urlencoding::encode(&wide_name);
+    let disposition = format!(
+        "attachment; filename=\"freehand-{plain}.{ext}\"; filename*=UTF-8''{wide_encoded}"
+    );
+
+    let mut resp = (StatusCode::OK, [("Content-Type", content_type)], body).into_response();
     apply_security_headers(resp.headers_mut(), false);
+    if let Ok(hv) = HeaderValue::from_str(&disposition) {
+        resp.headers_mut().insert("Content-Disposition", hv);
+    }
+    resp.headers_mut()
+        .insert("Content-Security-Policy", HeaderValue::from_static("sandbox"));
     resp
 }
 
@@ -1040,6 +1511,37 @@ async fn handle_file_preview(
         info["kind"] = json!("pdf");
         return json_ok(info);
     }
+    if is_html_file(&resolved) {
+        let raw = fs::read(&resolved).unwrap_or_default();
+        let cut = raw.len() > 2_000_000;
+        let slice = if cut { &raw[..2_000_000] } else { &raw[..] };
+        let preview_url = match st.html_previews.preview_url(&resolved).await {
+            Ok(u) => u,
+            Err(e) => {
+                return api_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "preview_failed",
+                    e.to_string(),
+                )
+            }
+        };
+        info["kind"] = json!("html");
+        info["text"] = json!(String::from_utf8_lossy(slice));
+        info["cut"] = json!(cut);
+        info["preview_url"] = json!(preview_url);
+        return json_ok(info);
+    }
+    if matches!(ext.as_str(), "csv" | "tsv") && size <= 2_000_000 {
+        if let Ok(text) = fs::read_to_string(&resolved) {
+            let (rows, cut) =
+                parse_csv_rows(&text, if ext == "tsv" { b'\t' } else { b',' }, 500);
+            info["kind"] = json!("csv");
+            info["rows"] = json!(rows);
+            info["cut"] = json!(cut);
+            return json_ok(info);
+        }
+    }
+
     let raw = fs::read(&resolved).unwrap_or_default();
     let cut = raw.len() > 256_000;
     let slice = if cut { &raw[..256_000] } else { &raw[..] };
@@ -1147,12 +1649,27 @@ async fn handle_download_file(
     let Ok(bytes) = fs::read(&resolved) else {
         return (StatusCode::NOT_FOUND, "Not found").into_response();
     };
+    let fname = resolved
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| "download".into());
+    let disp = format!(
+        "attachment; filename=download; filename*=UTF-8''{}",
+        urlencoding::encode(&fname)
+    );
     let mut resp = Response::new(Body::from(bytes));
     resp.headers_mut().insert(
         "Content-Type",
         HeaderValue::from_static("application/octet-stream"),
     );
     apply_security_headers(resp.headers_mut(), false);
+    if let Ok(hv) = HeaderValue::from_str(&disp) {
+        resp.headers_mut().insert("Content-Disposition", hv);
+    }
+    resp.headers_mut().insert(
+        "Content-Security-Policy",
+        HeaderValue::from_static("sandbox; default-src 'none'; frame-ancestors 'none'"),
+    );
     resp
 }
 
@@ -1169,58 +1686,26 @@ async fn handle_workbench_get(
 
     match action.as_str() {
         "state" => json_ok(st.workbench_state.snapshot_json()),
-        "health" => json_ok(json!({
-            "version": VERSION,
-            "pid": std::process::id(),
-            "started": st.started_at,
-            "busy": st.hub.any_busy(),
-            "build": st.build_id,
-            "home": freehand_home().to_string_lossy(),
-            "git": true,
-            "disk_free": 50_000_000_000_u64,
-            "ui_bytes": st.workbench_state.byte_size(),
-            "terminals": st.terminals.count(),
-            "config_ok": true,
-            "config_error": null,
-        })),
-        "connections" => {
-            let presets: Vec<Value> = SERVICES
-                .iter()
-                .map(|s| {
-                    json!({
-                        "id": s.id,
-                        "name": s.name,
-                        "config": {
-                            "provider": s.provider,
-                            "api_base": s.api_base,
-                            "api_key_env": s.api_key_env,
-                        }
-                    })
-                })
-                .collect();
+        "health" => {
+            let prob = config_problem();
             json_ok(json!({
-                "active": "default",
-                "items": [],
-                "presets": presets,
+                "version": VERSION,
+                "pid": std::process::id(),
+                "started": st.started_at,
+                "busy": st.hub.any_busy(),
+                "build": st.build_id,
+                "home": freehand_home().to_string_lossy(),
+                "git": true,
+                "disk_free": disk_free_bytes(&freehand_home()),
+                "ui_bytes": st.workbench_state.byte_size(),
+                "terminals": st.terminals.count(),
+                "config_ok": prob.is_none(),
+                "config_error": prob,
             }))
         }
-        "trash" => {
-            let mut items = Vec::new();
-            if let Ok(rd) = fs::read_dir(freehand_home().join("trash")) {
-                for e in rd.flatten() {
-                    if let Ok(h) = SessionHandle::load_dir(&e.path()) {
-                        items.push(json!({
-                            "id": h.id,
-                            "title": h.record.title,
-                            "cwd": h.record.cwd,
-                            "updated": h.updated_ts(),
-                        }));
-                    }
-                }
-            }
-            json_ok(json!({ "items": items }))
-        }
-        "workspaces" => json_ok(json!({ "items": [], "free": 50_000_000_000_u64 })),
+        "connections" => json_ok(connections_overview()),
+        "trash" => json_ok(json!({ "items": load_trashed_sessions() })),
+        "workspaces" => json_ok(list_workspaces()),
         "usage" | "tasks" => {
             let items: Vec<Value> = list_all_sessions()
                 .into_iter()
@@ -1240,7 +1725,7 @@ async fn handle_workbench_get(
                     row
                 })
                 .collect();
-            json_ok(json!({ "items": items, "note": "" }))
+            json_ok(json!({ "items": items, "note": "Local session estimates, not a provider bill or remaining subscription quota." }))
         }
         "limits" => json_ok(json!({ "items": [] })),
         "model-metadata" => {
@@ -1255,32 +1740,20 @@ async fn handle_workbench_get(
                 }
             }))
         }
-        "advanced" => json_ok(json!({
-            "values": {},
-            "defaults": {
-                "models": {
-                    "openai-responses": "gpt-6.1-sol",
-                    "anthropic": "claude-opus-5-5",
-                },
-                "reasoning_effort": "high",
-            },
-            "providers": ["openai-responses", "openai-chat", "anthropic", "copilot"],
-        })),
-        "skills" => {
-            let items: Vec<Value> = discover_skills(&st.launch_cwd, false)
-                .into_iter()
-                .map(|sk| {
-                    let text = fs::read_to_string(&sk.path).unwrap_or_default();
-                    json!({
-                        "name": sk.name,
-                        "text": text,
-                        "path": sk.path.to_string_lossy(),
-                    })
-                })
-                .collect();
-            json_ok(json!({ "items": items }))
+        "advanced" => json_ok(get_advanced_settings()),
+        "skills" => json_ok(list_user_skills()),
+        "scripts" => {
+            let proj = resolve_workbench_project(&st, &q);
+            json_ok(get_project_scripts(proj.as_deref()))
         }
-        "scripts" => json_ok(json!({ "items": [], "project": null })),
+        "csv" => {
+            let dir = resolve_workbench_dir(&st, &q);
+            let p = q.get("path").map(|s| s.as_str()).unwrap_or("");
+            match read_csv_preview(&dir, p, 500) {
+                Ok(v) => json_ok(v),
+                Err(e) => workbench_err_response(e),
+            }
+        }
         "files" => {
             let Some(sid) = q.get("session") else {
                 return api_error(StatusCode::BAD_REQUEST, "missing_session", "Missing session");
@@ -1317,7 +1790,14 @@ async fn handle_workbench_get(
             let untracked = q.get("untracked").map(|s| s == "1").unwrap_or(false);
             json_ok(git_diff_file_json(&dir, p, staged, untracked))
         }
-        "git-commit" => json_ok(json!({ "patch": "", "cut": false })),
+        "git-commit" => {
+            let dir = resolve_workbench_dir(&st, &q);
+            let commit = q.get("commit").map(|s| s.as_str()).unwrap_or("");
+            match git_commit_patch_json(&dir, commit) {
+                Ok(v) => json_ok(v),
+                Err(e) => workbench_err_response(e),
+            }
+        }
         "terminals" => {
             let sid = q.get("session").map(|s| s.as_str()).unwrap_or("");
             let only_id = q.get("id").map(|s| s.as_str());
@@ -1328,7 +1808,11 @@ async fn handle_workbench_get(
             let items = st.terminals.list_for_session(sid, only_id, after);
             json_ok(json!({ "items": items }))
         }
-        _ => api_error(StatusCode::NOT_FOUND, "not_found", "Unknown workbench endpoint"),
+        _ => api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Unknown workbench endpoint",
+        ),
     }
 }
 
@@ -1344,13 +1828,67 @@ async fn handle_workbench_post(
 
     match action.as_str() {
         "state" => {
-            if let Some(changes) = body.get("changes").and_then(|c| c.as_object()) {
-                let client = body.get("client").and_then(|c| c.as_str());
-                let seq = body.get("seq").and_then(|s| s.as_i64());
-                st.workbench_state.apply_changes(changes, client, seq);
+            let Some(changes) = body.get("changes").and_then(|c| c.as_object()) else {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "workbench",
+                    "Invalid UI state patch.",
+                );
+            };
+            let client = body.get("client").and_then(|c| c.as_str());
+            let seq = body.get("seq").and_then(|s| s.as_i64());
+            match st.workbench_state.try_apply_changes(changes, client, seq) {
+                Ok(()) => json_ok(json!({ "ok": true })),
+                Err(e) => api_error(StatusCode::BAD_REQUEST, "workbench", e.to_string()),
             }
-            json_ok(json!({ "ok": true }))
         }
+        "connection" => match mutate_connection(&body) {
+            Ok(v) => json_ok(v),
+            Err(e) => workbench_err_response(e),
+        },
+        "connection-models" => {
+            let cid = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            match connection_models(cid, curated_models_for_provider) {
+                Ok(v) => json_ok(v),
+                Err(e) => workbench_err_response(e),
+            }
+        }
+        "advanced" => match save_advanced_settings(&body) {
+            Ok(v) => json_ok(v),
+            Err(e) => workbench_err_response(e),
+        },
+        "skill" => match mutate_user_skill(&body) {
+            Ok(v) => json_ok(v),
+            Err(e) => workbench_err_response(e),
+        },
+        "scripts" => {
+            let proj = resolve_workbench_project_from_body(&st, &body);
+            let Some(proj_str) = proj else {
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "refused",
+                    "Project scripts belong to a project; this conversation has none.",
+                );
+            };
+            match save_project_scripts(&proj_str, body.get("items")) {
+                Ok(v) => json_ok(v),
+                Err(e) => workbench_err_response(e),
+            }
+        }
+        "repair-config" => {
+            let confirm = body
+                .get("confirm")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            match repair_config(confirm) {
+                Ok(v) => json_ok(v),
+                Err(e) => workbench_err_response(e),
+            }
+        }
+        "cleanup" => match cleanup_workspace(&body) {
+            Ok(v) => json_ok(v),
+            Err(e) => workbench_err_response(e),
+        },
         "terminal" => {
             let sid = body.get("session").and_then(|s| s.as_str()).unwrap_or("");
             let act = body.get("action").and_then(|a| a.as_str()).unwrap_or("");
@@ -1365,68 +1903,125 @@ async fn handle_workbench_post(
                     let cmd = body.get("command").and_then(|v| v.as_str());
                     match st.terminals.start(sid, &cwd, name, cmd).await {
                         Ok(snap) => json_ok(snap),
-                        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "term_err", e.to_string()),
+                        Err(e) => api_error(StatusCode::CONFLICT, "term_err", e.to_string()),
                     }
                 }
                 "input" => {
                     let tid = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
                     let txt = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                    let _ = st.terminals.write_input(tid, txt).await;
-                    json_ok(json!({ "ok": true }))
+                    match st.terminals.write_input(tid, txt).await {
+                        Ok(()) => json_ok(json!({ "ok": true })),
+                        Err(e) => api_error(StatusCode::BAD_REQUEST, "term_err", e.to_string()),
+                    }
+                }
+                "resize" => {
+                    let tid = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                    let rows = body.get("rows").and_then(|v| v.as_u64()).unwrap_or(24) as u16;
+                    let cols = body.get("cols").and_then(|v| v.as_u64()).unwrap_or(80) as u16;
+                    match st.terminals.resize(tid, rows, cols) {
+                        Ok(_) => json_ok(json!({ "ok": true })),
+                        Err(e) => api_error(StatusCode::NOT_FOUND, "term_err", e.to_string()),
+                    }
                 }
                 "close" => {
                     let tid = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
                     st.terminals.close(tid).await;
                     json_ok(json!({ "ok": true }))
                 }
-                _ => json_ok(json!({ "ok": true })),
+                _ => api_error(
+                    StatusCode::BAD_REQUEST,
+                    "workbench",
+                    "Unknown terminal operation.",
+                ),
             }
         }
         "git" => {
-            let sid = body.get("session").and_then(|s| s.as_str()).unwrap_or("");
-            let cwd = st
-                .hub
-                .get_or_load(sid)
-                .map(|c| PathBuf::from(&c.inner.lock().unwrap().session.config.workdir))
-                .unwrap_or_else(|_| st.launch_cwd.clone());
+            let cwd = resolve_workbench_dir_from_body(&st, &body);
             match execute_git_action(&cwd, &body) {
                 Ok(v) => json_ok(v),
                 Err(e) => api_error(StatusCode::CONFLICT, "refused", e.to_string()),
             }
         }
+        "editor" => {
+            let cwd = resolve_workbench_dir_from_body(&st, &body);
+            match open_in_editor(&cwd, &body) {
+                Ok(v) => json_ok(v),
+                Err(e) => workbench_err_response(e),
+            }
+        }
+        "save-as" | "promote" => {
+            let is_promote = action == "promote";
+            let sid = body.get("session").and_then(|s| s.as_str()).unwrap_or("");
+            let Ok(ctrl) = st.hub.get_or_load(sid) else {
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "workbench",
+                    "Open or create a conversation first.",
+                );
+            };
+            let (workdir, proj, busy) = {
+                let g = ctrl.inner.lock().unwrap();
+                (
+                    PathBuf::from(&g.session.config.workdir),
+                    g.session.record.project.clone(),
+                    g.busy,
+                )
+            };
+            if busy {
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "refused",
+                    "This waits until the model is done.",
+                );
+            }
+            match save_as_or_promote(is_promote, &workdir, proj.as_deref(), &body) {
+                Ok(v) => json_ok(v),
+                Err(e) => workbench_err_response(e),
+            }
+        }
         "restore" => {
             if let Some(sid) = body.get("id").and_then(|v| v.as_str()) {
-                let _ = restore_trashed_session(sid);
-                return json_ok(json!({ "id": sid }));
+                return match restore_trashed_session(sid) {
+                    Ok(()) => json_ok(json!({ "id": sid })),
+                    Err(e) => api_error(StatusCode::NOT_FOUND, "not_found", e.to_string()),
+                };
             }
             api_error(StatusCode::BAD_REQUEST, "missing_id", "Missing id")
         }
         "purge" => {
             if let Some(sid) = body.get("id").and_then(|v| v.as_str()) {
-                let _ = fs::remove_dir_all(freehand_home().join("trash").join(sid));
+                if !sid.contains('/') && !sid.contains('\\') && sid != "." && sid != ".." {
+                    let _ = fs::remove_dir_all(freehand_home().join("trash").join(sid));
+                }
             }
             json_ok(json!({ "ok": true }))
         }
         "endpoint-key" => {
             if let Some(name) = body.get("name").and_then(|v| v.as_str()) {
-                if let Some(key) = body.get("key").and_then(|v| v.as_str()) {
-                    let _ = save_service_api_key(name, key);
+                let mut store = AuthStore::load();
+                if let Some(key) = body
+                    .get("key")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    store.api_keys.insert(name.to_string(), key.trim().to_string());
                 } else {
-                    let _ = remove_service_credential(name);
+                    store.api_keys.remove(name);
                 }
+                let _ = store.save();
             }
             json_ok(json!({ "ok": true }))
         }
         "open-folder" => {
-            if let Some(sid) = body.get("session").and_then(|v| v.as_str()) {
-                if let Ok(ctrl) = st.hub.get_or_load(sid) {
-                    let wd = ctrl.inner.lock().unwrap().session.config.workdir.clone();
-                    let _ = open::that(wd);
-                }
-            }
+            let cwd = resolve_workbench_dir_from_body(&st, &body);
+            let _ = open::that(cwd);
             json_ok(json!({ "ok": true }))
         }
-        _ => json_ok(json!({ "ok": true })),
+        _ => api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Unknown workbench action",
+        ),
     }
 }
 
@@ -1438,7 +2033,11 @@ async fn handle_shutdown(State(st): State<Arc<AppState>>, headers: HeaderMap) ->
         return api_error(StatusCode::NOT_FOUND, "not_daemon", "Foreground server");
     }
     if st.hub.any_busy() {
-        return api_error(StatusCode::CONFLICT, "busy", "A session is currently running");
+        return api_error(
+            StatusCode::CONFLICT,
+            "busy",
+            "A session is currently running",
+        );
     }
     if let Some(tx) = st.shutdown_tx.lock().unwrap().take() {
         let _ = tx.send(());
@@ -1455,7 +2054,10 @@ async fn handle_trust(
         return resp;
     }
     if let Some(cwd_str) = body.get("cwd").and_then(|v| v.as_str()) {
-        let trusted = body.get("trusted").and_then(|v| v.as_bool()).unwrap_or(true);
+        let trusted = body
+            .get("trusted")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         let mut cfg = UserConfig::load();
         let _ = cfg.set_project_trust(Path::new(cwd_str), trusted);
     }
@@ -1470,13 +2072,21 @@ async fn handle_create_session(
     if let Err(resp) = st.security.verify_post(&headers) {
         return resp;
     }
+    if config_problem().is_some() {
+        return api_error(
+            StatusCode::CONFLICT,
+            "refused",
+            "Fix the invalid configuration in Service health before starting a conversation.",
+        );
+    }
+
     let no_project = body
         .get("no_project")
         .and_then(|v| v.as_bool())
         .unwrap_or(false)
         || (body.get("project").map(|v| v.is_null()).unwrap_or(false));
 
-    let cwd_opt = if no_project {
+    let mut cwd_opt = if no_project {
         None
     } else {
         Some(
@@ -1505,6 +2115,24 @@ async fn handle_create_session(
         }
     }
 
+    if let (Some(wt), Some(base_cwd)) = (body.get("worktree"), cwd_opt.clone()) {
+        if !wt.is_null() {
+            let Some(wt_obj) = wt.as_object() else {
+                return api_error(StatusCode::BAD_REQUEST, "bad_worktree", "Invalid worktree.");
+            };
+            let branch = wt_obj.get("branch").and_then(|b| b.as_str()).unwrap_or("");
+            let base = wt_obj.get("base").and_then(|b| b.as_str()).unwrap_or("");
+            match create_new_worktree(&base_cwd, branch, base) {
+                Ok(new_wt) => {
+                    let mut cfg = UserConfig::load();
+                    let _ = cfg.set_project_trust(&new_wt, true);
+                    cwd_opt = Some(new_wt);
+                }
+                Err(e) => return api_error(StatusCode::CONFLICT, "refused", e.to_string()),
+            }
+        }
+    }
+
     match SessionHandle::create(CreateSessionOpts {
         cwd: cwd_opt,
         no_project,
@@ -1512,12 +2140,24 @@ async fn handle_create_session(
         web: true,
         ..Default::default()
     }) {
-        Ok(handle) => {
+        Ok(mut handle) => {
+            let user_cfg = UserConfig::load();
+            if let Some(ref active_cid) = user_cfg.active_connection {
+                handle
+                    .config
+                    .extra
+                    .insert("connection_id".into(), Value::String(active_cid.clone()));
+                let _ = handle.save_config();
+            }
             let id = handle.id.clone();
             st.hub.insert(handle);
             json_ok(json!({ "id": id }))
         }
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "create_failed", e.to_string()),
+        Err(e) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "create_failed",
+            e.to_string(),
+        ),
     }
 }
 
@@ -1530,7 +2170,10 @@ async fn handle_projects(
         return resp;
     }
     let path_str = body.get("path").and_then(|v| v.as_str()).unwrap_or("");
-    let remove = body.get("remove").and_then(|v| v.as_bool()).unwrap_or(false);
+    let remove = body
+        .get("remove")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
     let canon = fs::canonicalize(path_str).unwrap_or_else(|_| PathBuf::from(path_str));
     let key = canon.to_string_lossy().to_string();
     let mut cfg = UserConfig::load();
@@ -1559,14 +2202,26 @@ async fn handle_post_settings(
             "show_thinking" => {
                 cfg.show_thinking = val.and_then(|v| v.as_str()).map(|s| s.to_string())
             }
-            "notify" => cfg.notify = val.and_then(|v| v.as_bool()),
+            "notify" => {
+                cfg.notify = match val {
+                    Some(Value::Bool(b)) => Some(*b),
+                    Some(Value::String(s)) => Some(s != "off"),
+                    _ => None,
+                }
+            }
             "progress_updates" => cfg.progress_updates = val.and_then(|v| v.as_bool()),
             "next_question" => cfg.next_question = val.and_then(|v| v.as_bool()),
-            _ => {}
+            _ => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "bad_setting",
+                    format!("{key} cannot be set here."),
+                );
+            }
         }
         let _ = cfg.save();
     }
-    json_ok(build_settings_json(&st.launch_cwd))
+    json_ok(build_settings_json(&st, &st.launch_cwd))
 }
 
 async fn handle_login(
@@ -1577,12 +2232,64 @@ async fn handle_login(
     if let Err(resp) = st.security.verify_post(&headers) {
         return resp;
     }
-    let svc = body.get("service").and_then(|s| s.as_str()).unwrap_or("openai");
+    let svc = body
+        .get("service")
+        .and_then(|s| s.as_str())
+        .unwrap_or("openai");
+
+    if svc == "chatgpt" && body.get("key").is_none() {
+        {
+            let mut guard = st.oauth_flow.lock().unwrap();
+            if let Some(prev) = guard.take() {
+                prev.cancel();
+            }
+        }
+        let port = std::env::var("FREEHAND_OAUTH_PORT")
+            .ok()
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or_else(|| ChatGptOAuthOptions::default().port);
+
+        return match start_chatgpt_oauth_flow(ChatGptOAuthOptions {
+            port,
+            open_browser: false,
+            ..Default::default()
+        })
+        .await
+        {
+            Ok(handle) => {
+                let auth_url = handle.auth_url.clone();
+                *st.oauth_flow.lock().unwrap() = Some(handle);
+                json_ok(json!({
+                    "signin": {
+                        "url": auth_url,
+                        "done": false,
+                        "error": null,
+                        "code": null,
+                        "service": "chatgpt",
+                    }
+                }))
+            }
+            Err(e) => json_ok(json!({
+                "signin": {
+                    "url": null,
+                    "done": false,
+                    "error": e.to_string(),
+                    "code": null,
+                    "service": "chatgpt",
+                }
+            })),
+        };
+    }
+
     if let Some(key) = body.get("key").and_then(|k| k.as_str()) {
         if let Err(e) = save_service_api_key(svc, key) {
             return api_error(StatusCode::CONFLICT, "refused", e.to_string());
         }
-        if body.get("default").and_then(|d| d.as_bool()).unwrap_or(true) {
+        if body
+            .get("default")
+            .and_then(|d| d.as_bool())
+            .unwrap_or(true)
+        {
             if let Some(preset) = find_service(svc) {
                 let mut cfg = UserConfig::load();
                 cfg.provider = Some(preset.provider.into());
@@ -1592,13 +2299,14 @@ async fn handle_login(
                 let _ = cfg.save();
             }
         }
-        return json_ok(build_settings_json(&st.launch_cwd));
+        return json_ok(build_settings_json(&st, &st.launch_cwd));
     }
+
     json_ok(json!({
         "signin": {
             "url": null,
             "code": null,
-            "error": "For ChatGPT browser OAuth sign-in, run `freehand login` once in terminal or enter an API key below.",
+            "error": format!("API key required for '{svc}'."),
             "done": false,
             "service": svc,
         }
@@ -1623,7 +2331,7 @@ async fn handle_provider(
             let _ = cfg.save();
         }
     }
-    json_ok(build_settings_json(&st.launch_cwd))
+    json_ok(build_settings_json(&st, &st.launch_cwd))
 }
 
 async fn handle_logout(
@@ -1635,9 +2343,192 @@ async fn handle_logout(
         return resp;
     }
     if let Some(svc) = body.get("service").and_then(|s| s.as_str()) {
-        let _ = remove_service_credential(svc);
+        if svc == "chatgpt" {
+            if let Some(h) = st.oauth_flow.lock().unwrap().take() {
+                h.cancel();
+            }
+            let _ = logout_chatgpt_oauth(false).await;
+        } else {
+            let _ = remove_service_credential(svc);
+        }
     }
-    json_ok(build_settings_json(&st.launch_cwd))
+    json_ok(build_settings_json(&st, &st.launch_cwd))
+}
+
+fn split_shell_words(input: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut token_started = false;
+
+    for ch in input.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            token_started = true;
+            continue;
+        }
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        if in_double {
+            if ch == '"' {
+                in_double = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else {
+                cur.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\\' => {
+                escaped = true;
+                token_started = true;
+            }
+            '\'' => {
+                in_single = true;
+                token_started = true;
+            }
+            '"' => {
+                in_double = true;
+                token_started = true;
+            }
+            c if c.is_whitespace() => {
+                if token_started {
+                    words.push(std::mem::take(&mut cur));
+                    token_started = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                token_started = true;
+            }
+        }
+    }
+
+    if in_single || in_double || escaped {
+        return Err("Unclosed quote in command or environment line.".into());
+    }
+    if token_started {
+        words.push(cur);
+    }
+    Ok(words)
+}
+
+fn parse_mcp_spec_from_body(body: &Value) -> Result<McpServerConfig, String> {
+    let mut pairs: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(obj) = body.get("pairs").and_then(|v| v.as_object()) {
+        for (k, v) in obj {
+            if let Some(vs) = v.as_str() {
+                pairs.insert(k.clone(), vs.to_string());
+            }
+        }
+    }
+    if let Some(pline) = body.get("pairs_line").and_then(|v| v.as_str()) {
+        for entry in split_shell_words(pline)? {
+            let Some((k, v)) = entry.split_once('=') else {
+                return Err("Use NAME=VALUE for each entry.".into());
+            };
+            if k.is_empty() {
+                return Err("Use NAME=VALUE for each entry.".into());
+            }
+            pairs.insert(k.to_string(), v.to_string());
+        }
+    }
+
+    if let Some(url) = body
+        .get("url")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        if !(url.starts_with("http://") || url.starts_with("https://")) {
+            return Err("MCP server URL must start with http:// or https://".into());
+        }
+        let mut headers = pairs;
+        if let Some(h_obj) = body.get("headers").and_then(|v| v.as_object()) {
+            for (k, v) in h_obj {
+                if let Some(vs) = v.as_str() {
+                    headers.insert(k.clone(), vs.to_string());
+                }
+            }
+        }
+        return Ok(McpServerConfig {
+            url: Some(url.to_string()),
+            headers,
+            persistent: body
+                .get("persistent")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false),
+            ..Default::default()
+        });
+    }
+
+    let mut argv: Vec<String> = Vec::new();
+    if let Some(cmdline) = body
+        .get("command_line")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        argv = split_shell_words(cmdline)?;
+    } else if let Some(arr) = body.get("argv").and_then(|v| v.as_array()) {
+        for a in arr {
+            if let Some(s) = a.as_str() {
+                argv.push(s.to_string());
+            }
+        }
+    } else if let Some(cmd) = body
+        .get("command")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+    {
+        argv.push(cmd.trim().to_string());
+        if let Some(args_arr) = body.get("args").and_then(|v| v.as_array()) {
+            for a in args_arr {
+                if let Some(s) = a.as_str() {
+                    argv.push(s.to_string());
+                }
+            }
+        }
+    }
+
+    if argv.is_empty() {
+        return Err("Give the command that starts the server, or its http(s) address.".into());
+    }
+
+    let mut env = pairs;
+    if let Some(env_obj) = body.get("env").and_then(|v| v.as_object()) {
+        for (k, v) in env_obj {
+            if let Some(vs) = v.as_str() {
+                env.insert(k.clone(), vs.to_string());
+            }
+        }
+    }
+    let cwd = body
+        .get("cwd")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| s.to_string());
+
+    Ok(McpServerConfig {
+        command: Some(argv.remove(0)),
+        args: argv,
+        env,
+        cwd,
+        persistent: body
+            .get("persistent")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false),
+        ..Default::default()
+    })
 }
 
 async fn handle_mcp(
@@ -1648,16 +2539,33 @@ async fn handle_mcp(
     if let Err(resp) = st.security.verify_post(&headers) {
         return resp;
     }
-    if let Some(name) = body.get("name").and_then(|n| n.as_str()) {
-        let mut cfg = UserConfig::load();
-        if body.get("remove").and_then(|r| r.as_bool()).unwrap_or(false) {
-            cfg.mcp_servers.remove(name);
-        } else {
-            cfg.mcp_servers.insert(name.to_string(), body.clone());
+    let Some(name) = body.get("name").and_then(|n| n.as_str()) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "missing_name",
+            "Missing MCP server name.",
+        );
+    };
+
+    if body
+        .get("remove")
+        .and_then(|r| r.as_bool())
+        .unwrap_or(false)
+    {
+        if let Err(e) = remove_mcp_server(name) {
+            return api_error(StatusCode::BAD_REQUEST, "bad_mcp", e.to_string());
         }
-        let _ = cfg.save();
+        return json_ok(build_settings_json(&st, &st.launch_cwd));
     }
-    json_ok(build_settings_json(&st.launch_cwd))
+
+    let spec = match parse_mcp_spec_from_body(&body) {
+        Ok(s) => s,
+        Err(msg) => return api_error(StatusCode::BAD_REQUEST, "bad_mcp", msg),
+    };
+    if let Err(e) = add_mcp_server(name, spec) {
+        return api_error(StatusCode::BAD_REQUEST, "bad_mcp", e.to_string());
+    }
+    json_ok(build_settings_json(&st, &st.launch_cwd))
 }
 
 async fn handle_session_message(
@@ -1672,29 +2580,110 @@ async fn handle_session_message(
     let Ok(ctrl) = st.hub.get_or_load(&sid) else {
         return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
     };
-    let text = body
+    let mut text = body
         .get("text")
         .and_then(|t| t.as_str())
         .unwrap_or("")
+        .trim()
         .to_string();
     let mode = body
         .get("mode")
         .and_then(|m| m.as_str())
-        .unwrap_or("queue")
+        .unwrap_or("steer")
         .to_string();
-    let mut images = Vec::new();
+    if !matches!(mode.as_str(), "steer" | "queue") {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "bad_mode",
+            "Message mode must be steer or queue.",
+        );
+    }
+
+    let mut image_data_urls = Vec::new();
+    let mut new_images_to_persist = Vec::new();
+
     if let Some(arr) = body.get("images").and_then(|i| i.as_array()) {
-        for img in arr {
-            if let Some(b64) = img.get("data").and_then(|d| d.as_str()) {
-                if b64.starts_with("data:") {
-                    images.push(b64.to_string());
-                } else {
-                    images.push(format!("data:image/png;base64,{b64}"));
+        for img in arr.iter().take(MAX_ATTACHED_IMAGES) {
+            let Some(raw_b64) = img.get("data").and_then(|d| d.as_str()) else {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "bad_image",
+                    "An image could not be read.",
+                );
+            };
+            let (bytes, data_url) = match decode_base64_image_payload(raw_b64) {
+                Ok(pair) => pair,
+                Err(_) => {
+                    return api_error(
+                        StatusCode::BAD_REQUEST,
+                        "bad_image",
+                        "An image could not be read.",
+                    )
                 }
+            };
+            if bytes.len() > MAX_IMAGE_BYTES {
+                return api_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "image_too_large",
+                    "Image is larger than 4 MB.",
+                );
             }
+            let orig_name = img
+                .get("name")
+                .and_then(|n| n.as_str())
+                .unwrap_or("image")
+                .to_string();
+            image_data_urls.push(data_url);
+            new_images_to_persist.push((orig_name, bytes));
         }
     }
-    let result = ctrl.send_or_queue(text, mode, images);
+
+    // Re-attach previously stored session pictures (e.g. after rewind + resubmit)
+    if let Some(pics_arr) = body.get("pictures").and_then(|p| p.as_array()) {
+        let sess_dir = ctrl.inner.lock().unwrap().session.dir.clone();
+        for pic_val in pics_arr {
+            if image_data_urls.len() >= MAX_ATTACHED_IMAGES {
+                break;
+            }
+            let Some(pic_name) = pic_val.as_str() else {
+                continue;
+            };
+            if !is_valid_picture_filename(pic_name) {
+                return api_error(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "An image of that message is no longer there.",
+                );
+            }
+            let Some(mime) = picture_mime_from_filename(pic_name) else {
+                return api_error(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "An image of that message is no longer there.",
+                );
+            };
+            let Ok(bytes) = fs::read(sess_dir.join("images").join(pic_name)) else {
+                return api_error(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "An image of that message is no longer there.",
+                );
+            };
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            image_data_urls.push(format!("data:{mime};base64,{b64}"));
+            new_images_to_persist.push((pic_name.to_string(), bytes));
+        }
+    }
+
+    if text.is_empty() && image_data_urls.is_empty() {
+        return api_error(StatusCode::CONFLICT, "refused", "The message is empty.");
+    }
+    if text.is_empty() {
+        text = "(see the image)".into();
+    }
+
+    let result =
+        ctrl.send_or_queue_with_images(text, mode, image_data_urls, new_images_to_persist);
     json_ok(json!({ "result": result }))
 }
 
@@ -1711,7 +2700,7 @@ async fn handle_session_shell(
         return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
     };
     let cmd = body.get("command").and_then(|c| c.as_str()).unwrap_or("");
-    let share = body.get("share").and_then(|s| s.as_bool()).unwrap_or(false);
+    let share = body.get("share").and_then(|s| s.as_bool()).unwrap_or(true);
     let res = ctrl.run_local_shell(cmd, share).await;
     json_ok(res)
 }
@@ -1741,23 +2730,357 @@ async fn handle_session_undo(
     let Ok(ctrl) = st.hub.get_or_load(&sid) else {
         return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
     };
-    let snaps = {
+    ctrl.invalidate_suggestion();
+    let (snaps, sess_dir, provider) = {
         let g = ctrl.inner.lock().unwrap();
         if g.busy {
-            return api_error(StatusCode::CONFLICT, "refused", "Session is currently running");
+            return api_error(
+                StatusCode::CONFLICT,
+                "refused",
+                "Session is currently running",
+            );
         }
-        SnapshotManager::new(
-            &PathBuf::from(&g.session.config.workdir),
-            &g.session.dir,
-            &g.session.id,
+        (
+            SnapshotManager::new(
+                &PathBuf::from(&g.session.config.workdir),
+                &g.session.dir,
+                &g.session.id,
+            ),
+            g.session.dir.clone(),
+            g.session.config.provider.clone(),
         )
     };
     match snaps.undo(false) {
-        Ok(outcome) => json_ok(json!({
-            "label": outcome.label,
-            "files": outcome.files,
-            "state": ctrl.state_json(),
-        })),
+        Ok(outcome) => {
+            if !outcome.files.is_empty() {
+                if let Ok(mut tm) = TranscriptManager::load_or_init(&sess_dir) {
+                    let list: Vec<&str> = outcome
+                        .files
+                        .iter()
+                        .take(20)
+                        .map(|f| f.path.as_str())
+                        .collect();
+                    let note = format!(
+                        "[harness] the user undid the file changes made since their message \"{}\"; these files are back to their earlier state: {}.",
+                        outcome.label,
+                        list.join(", ")
+                    );
+                    tm.push_harness_note(&provider, &note);
+                    let _ = tm.save(true);
+                }
+            }
+            json_ok(json!({
+                "label": outcome.label,
+                "files": outcome.files,
+                "state": ctrl.state_json(),
+            }))
+        }
+        Err(e) => api_error(StatusCode::CONFLICT, "refused", e.to_string()),
+    }
+}
+
+async fn handle_session_rewind(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(sid): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = st.security.verify_post(&headers) {
+        return resp;
+    }
+    let Ok(ctrl) = st.hub.get_or_load(&sid) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
+    };
+
+    let Some(turn_n) = body.get("n").and_then(|v| v.as_u64()).map(|n| n as usize) else {
+        return api_error(
+            StatusCode::CONFLICT,
+            "refused",
+            "There is no such message to go back to.",
+        );
+    };
+    let what = body.get("what").and_then(|v| v.as_str()).unwrap_or("");
+    if !matches!(what, "conversation" | "code" | "both") {
+        return api_error(
+            StatusCode::CONFLICT,
+            "refused",
+            "There is no such message to go back to.",
+        );
+    }
+    let force = body
+        .get("force")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let want_code = matches!(what, "code" | "both");
+    let want_conv = matches!(what, "conversation" | "both");
+
+    let (workdir, sess_dir, provider, messages) = {
+        let g = ctrl.inner.lock().unwrap();
+        if g.busy {
+            return api_error(
+                StatusCode::CONFLICT,
+                "refused",
+                "This waits until the model is done.",
+            );
+        }
+        (
+            PathBuf::from(&g.session.config.workdir),
+            g.session.dir.clone(),
+            g.session.config.provider.clone(),
+            g.session.load_messages_index(),
+        )
+    };
+
+    if turn_n >= messages.len() {
+        return api_error(
+            StatusCode::CONFLICT,
+            "refused",
+            "There is no such message to go back to.",
+        );
+    }
+
+    if want_code && st.hub.any_busy_in_workdir(&workdir, Some(&ctrl.id)) {
+        return api_error(
+            StatusCode::CONFLICT,
+            "folder_busy",
+            "Another conversation is working in this folder. Uncheck 'Revert file changes' to undo the conversation only, or stop that conversation first.",
+        );
+    }
+
+    // Capture original user message's stored pictures before rewinding journal
+    let prior_history = build_rich_history(&sess_dir);
+    let pictures: Vec<String> = prior_history
+        .iter()
+        .find(|ev| {
+            ev.get("type").and_then(|t| t.as_str()) == Some("user")
+                && ev.get("n").and_then(|n| n.as_u64()) == Some(turn_n as u64)
+        })
+        .and_then(|ev| ev.get("pictures").and_then(|p| p.as_array()))
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let target_msg = &messages[turn_n];
+    let snaps = SnapshotManager::new(&workdir, &sess_dir, &ctrl.id);
+
+    let mut files_restored = 0usize;
+    let mut overwritten: Vec<String> = Vec::new();
+
+    if want_code {
+        let target_commit = target_msg
+            .commit
+            .clone()
+            .filter(|c| !c.trim().is_empty())
+            .or_else(|| snaps.load_entries().get(turn_n).map(|e| e.commit.clone()));
+
+        match target_commit {
+            Some(ref commit) if snaps.disabled_reason.is_none() => {
+                match snaps.rewind_code_to(commit, force) {
+                    Ok(outcome) => {
+                        files_restored = outcome.files.len();
+                        overwritten = outcome.overwritten_conflicts;
+                        if !want_conv && files_restored > 0 {
+                            if let Ok(mut tm) = TranscriptManager::load_or_init(&sess_dir) {
+                                let list: Vec<&str> = outcome
+                                    .files
+                                    .iter()
+                                    .take(20)
+                                    .map(|f| f.path.as_str())
+                                    .collect();
+                                let note = format!(
+                                    "[harness] the user put the files back as they were before their message: {}.",
+                                    list.join(", ")
+                                );
+                                tm.push_harness_note(&provider, &note);
+                                let _ = tm.save(true);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        return api_error(StatusCode::CONFLICT, "refused", e.to_string());
+                    }
+                }
+            }
+            _ if !want_conv => {
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "refused",
+                    "No saved file checkpoint for this message.",
+                );
+            }
+            _ => {}
+        }
+    }
+
+    let mut restored_text = String::new();
+    if want_conv {
+        let conv_res = {
+            let mut g = ctrl.inner.lock().unwrap();
+            g.session.rewind_conversation(turn_n)
+        };
+        match conv_res {
+            Ok((prompt_txt, _)) => {
+                restored_text = prompt_txt;
+            }
+            Err(e) => {
+                return api_error(StatusCode::CONFLICT, "refused", e.to_string());
+            }
+        }
+    }
+
+    ctrl.invalidate_suggestion();
+    let state_val = ctrl.state_json();
+    let history = build_rich_history(&sess_dir);
+
+    json_ok(json!({
+        "text": restored_text,
+        "files": files_restored,
+        "conversation": want_conv,
+        "overwritten": overwritten,
+        "pictures": if want_conv { pictures } else { Vec::<String>::new() },
+        "state": state_val,
+        "history": history,
+    }))
+}
+
+async fn handle_session_revert_files(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(sid): AxumPath<String>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Err(resp) = st.security.verify_post(&headers) {
+        return resp;
+    }
+    let Ok(ctrl) = st.hub.get_or_load(&sid) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
+    };
+    let paths: Vec<String> = body
+        .get("paths")
+        .and_then(|p| p.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    if paths.is_empty() {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "missing_paths",
+            "Choose the files to put back.",
+        );
+    }
+
+    ctrl.invalidate_suggestion();
+    let (snaps, sess_dir, provider) = {
+        let g = ctrl.inner.lock().unwrap();
+        if g.busy {
+            return api_error(
+                StatusCode::CONFLICT,
+                "refused",
+                "This waits until the model is done.",
+            );
+        }
+        (
+            SnapshotManager::new(
+                &PathBuf::from(&g.session.config.workdir),
+                &g.session.dir,
+                &g.session.id,
+            ),
+            g.session.dir.clone(),
+            g.session.config.provider.clone(),
+        )
+    };
+
+    match snaps.revert_specific_files(&paths) {
+        Ok(outcome) => {
+            if !outcome.files.is_empty() {
+                if let Ok(mut tm) = TranscriptManager::load_or_init(&sess_dir) {
+                    let list: Vec<&str> = outcome
+                        .files
+                        .iter()
+                        .take(20)
+                        .map(|f| f.path.as_str())
+                        .collect();
+                    let note = format!(
+                        "[harness] the user undid the file changes made since their message \"{}\"; these files are back to their earlier state: {}.",
+                        outcome.label,
+                        list.join(", ")
+                    );
+                    tm.push_harness_note(&provider, &note);
+                    let _ = tm.save(true);
+                }
+            }
+            json_ok(json!({
+                "label": outcome.label,
+                "files": outcome.files,
+                "state": ctrl.state_json(),
+            }))
+        }
+        Err(e) => api_error(StatusCode::CONFLICT, "refused", e.to_string()),
+    }
+}
+
+async fn handle_session_put_back(
+    State(st): State<Arc<AppState>>,
+    headers: HeaderMap,
+    AxumPath(sid): AxumPath<String>,
+) -> Response {
+    if let Err(resp) = st.security.verify_post(&headers) {
+        return resp;
+    }
+    let Ok(ctrl) = st.hub.get_or_load(&sid) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
+    };
+    ctrl.invalidate_suggestion();
+    let (snaps, sess_dir, provider) = {
+        let g = ctrl.inner.lock().unwrap();
+        if g.busy {
+            return api_error(
+                StatusCode::CONFLICT,
+                "refused",
+                "This waits until the model is done.",
+            );
+        }
+        (
+            SnapshotManager::new(
+                &PathBuf::from(&g.session.config.workdir),
+                &g.session.dir,
+                &g.session.id,
+            ),
+            g.session.dir.clone(),
+            g.session.config.provider.clone(),
+        )
+    };
+
+    match snaps.put_back() {
+        Ok(outcome) => {
+            if !outcome.files.is_empty() {
+                if let Ok(mut tm) = TranscriptManager::load_or_init(&sess_dir) {
+                    let list: Vec<&str> = outcome
+                        .files
+                        .iter()
+                        .take(20)
+                        .map(|f| f.path.as_str())
+                        .collect();
+                    let note = format!(
+                        "[harness] the user put back their own changes to these files: {}.",
+                        list.join(", ")
+                    );
+                    tm.push_harness_note(&provider, &note);
+                    let _ = tm.save(true);
+                }
+            }
+            json_ok(json!({
+                "label": outcome.label,
+                "files": outcome.files,
+                "state": ctrl.state_json(),
+            }))
+        }
         Err(e) => api_error(StatusCode::CONFLICT, "refused", e.to_string()),
     }
 }
@@ -1780,8 +3103,19 @@ async fn handle_session_flag(
         let mut g = ctrl.inner.lock().unwrap();
         match name {
             "pinned" => g.session.record.pinned = on,
-            "archived" => g.session.record.archived = on,
-            _ => {}
+            "archived" => {
+                g.session.record.archived = on;
+                if on {
+                    g.session.record.pinned = false;
+                }
+            }
+            _ => {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "bad_flag",
+                    "A session is pinned or archived.",
+                );
+            }
         }
         let _ = g.session.save_record();
     }
@@ -1794,6 +3128,7 @@ async fn handle_session_branch(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
     AxumPath(sid): AxumPath<String>,
+    body: Option<Json<Value>>,
 ) -> Response {
     if let Err(resp) = st.security.verify_post(&headers) {
         return resp;
@@ -1801,17 +3136,38 @@ async fn handle_session_branch(
     let Ok(ctrl) = st.hub.get_or_load(&sid) else {
         return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
     };
-    let forked = {
+    let branch_turn = body
+        .as_ref()
+        .and_then(|Json(v)| v.get("n"))
+        .and_then(|n| n.as_i64());
+
+    let (forked, msgs_len) = {
         let g = ctrl.inner.lock().unwrap();
-        g.session.fork()
+        if g.busy {
+            return api_error(
+                StatusCode::CONFLICT,
+                "refused",
+                "This waits until the model is done.",
+            );
+        }
+        (g.session.fork(), g.session.load_messages_index().len())
     };
     match forked {
-        Ok(new_sess) => {
+        Ok(mut new_sess) => {
+            if let Some(n) = branch_turn {
+                if n >= 0 && ((n as usize) + 1) < msgs_len {
+                    let _ = new_sess.rewind_conversation((n as usize) + 1);
+                }
+            }
             let new_id = new_sess.id.clone();
             st.hub.insert(new_sess);
             json_ok(json!({ "id": new_id }))
         }
-        Err(e) => api_error(StatusCode::INTERNAL_SERVER_ERROR, "fork_failed", e.to_string()),
+        Err(e) => api_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "fork_failed",
+            e.to_string(),
+        ),
     }
 }
 
@@ -1823,7 +3179,15 @@ async fn handle_session_delete(
     if let Err(resp) = st.security.verify_post(&headers) {
         return resp;
     }
+    if st.terminals.has_running_for_owner(&sid) {
+        return api_error(
+            StatusCode::CONFLICT,
+            "refused",
+            "Close this conversation's integrated terminals before deleting it.",
+        );
+    }
     if let Ok(ctrl) = st.hub.get_or_load(&sid) {
+        ctrl.invalidate_suggestion();
         ctrl.interrupt();
         ctrl.emit(json!({ "type": "deleted" }));
     }
@@ -1845,33 +3209,46 @@ async fn handle_session_config(
         return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
     };
     if let Some(key) = body.get("key").and_then(|k| k.as_str()) {
-        let mut g = ctrl.inner.lock().unwrap();
-        match key {
-            "model" => {
-                if let Some(m) = body.get("value").and_then(|v| v.as_str()) {
-                    g.session.config.model = m.to_string();
-                    let md = lookup_model_metadata(m);
-                    if let Some(cw) = md.context_window {
-                        g.session.config.context_window = Some(cw);
+        {
+            let mut g = ctrl.inner.lock().unwrap();
+            match key {
+                "model" => {
+                    if let Some(m) = body.get("value").and_then(|v| v.as_str()) {
+                        g.session.config.model = m.to_string();
+                        let md = lookup_model_metadata(m);
+                        if let Some(cw) = md.context_window {
+                            g.session.config.context_window = Some(cw);
+                        }
                     }
                 }
-            }
-            "reasoning_effort" => {
-                if let Some(e) = body.get("value").and_then(|v| v.as_str()) {
-                    g.session.config.reasoning_effort = e.to_string();
+                "reasoning_effort" => {
+                    if let Some(e) = body.get("value").and_then(|v| v.as_str()) {
+                        g.session.config.reasoning_effort = e.to_string();
+                    }
                 }
-            }
-            "progress_updates" => {
-                if let Some(b) = body.get("value").and_then(|v| v.as_bool()) {
-                    g.session.config.progress_updates = b;
+                "progress_updates" => {
+                    if let Some(b) = body.get("value").and_then(|v| v.as_bool()) {
+                        g.session.config.progress_updates = b;
+                    }
                 }
+                "next_question" => {
+                    if let Some(b) = body.get("value").and_then(|v| v.as_bool()) {
+                        g.session
+                            .config
+                            .extra
+                            .insert("next_question".into(), json!(b));
+                        let mut ucfg = UserConfig::load();
+                        ucfg.next_question = Some(b);
+                        let _ = ucfg.save();
+                    }
+                }
+                "compaction" => {
+                    g.session.config.compaction = body.get("value").cloned();
+                }
+                _ => {}
             }
-            "compaction" => {
-                g.session.config.compaction = body.get("value").cloned();
-            }
-            _ => {}
+            let _ = g.session.save_config();
         }
-        let _ = g.session.save_config();
     }
     json_ok(json!({ "state": ctrl.state_json() }))
 }
@@ -1892,8 +3269,12 @@ async fn handle_session_title(
         .get("title")
         .and_then(|t| t.as_str())
         .unwrap_or("")
-        .trim()
-        .to_string();
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .take(200)
+        .collect::<String>();
     {
         let mut g = ctrl.inner.lock().unwrap();
         g.session.record.title = title.clone();
@@ -1915,7 +3296,10 @@ async fn handle_session_unqueue(
     let Ok(ctrl) = st.hub.get_or_load(&sid) else {
         return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
     };
-    let qid = body.get("queue_id").and_then(|v| v.as_str());
+    let qid = body
+        .get("queue_id")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty());
     let mut removed_text = String::new();
     let mut removed_id = None;
     {
@@ -1944,18 +3328,21 @@ async fn handle_session_unqueue(
 async fn handle_session_suggestion(
     State(st): State<Arc<AppState>>,
     headers: HeaderMap,
-    AxumPath(_sid): AxumPath<String>,
+    AxumPath(sid): AxumPath<String>,
     Json(body): Json<Value>,
 ) -> Response {
     if let Err(resp) = st.security.verify_post(&headers) {
         return resp;
     }
+    let Ok(ctrl) = st.hub.get_or_load(&sid) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
+    };
     let turn = body.get("turn").and_then(|t| t.as_str()).unwrap_or("");
-    json_ok(json!({
-        "turn": turn,
-        "status": "disabled",
-        "text": "",
-    }))
+    let cancel = body
+        .get("cancel")
+        .and_then(|c| c.as_bool())
+        .unwrap_or(false);
+    json_ok(ctrl.request_or_cancel_suggestion(turn, cancel))
 }
 
 async fn handle_file_action(
@@ -1970,17 +3357,102 @@ async fn handle_file_action(
     let Ok(ctrl) = st.hub.get_or_load(&sid) else {
         return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
     };
-    if let Some(raw_p) = body.get("path").and_then(|p| p.as_str()) {
-        let resolved = resolve_session_file(&ctrl, raw_p);
-        let action = body.get("action").and_then(|a| a.as_str()).unwrap_or("open");
-        if action == "reveal" {
-            let dir = resolved.parent().unwrap_or(&resolved);
-            let _ = open::that(dir);
-        } else {
-            let _ = open::that(&resolved);
-        }
+    let Some(raw_p) = body.get("path").and_then(|p| p.as_str()) else {
+        return api_error(StatusCode::BAD_REQUEST, "missing_path", "Missing path");
+    };
+    let resolved = resolve_session_file(&ctrl, raw_p);
+    if !resolved.is_file() {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "File not found");
     }
-    json_ok(json!({ "ok": true }))
+    let action = body
+        .get("action")
+        .and_then(|a| a.as_str())
+        .unwrap_or("open");
+
+    match action {
+        "browser" => {
+            if !is_html_file(&resolved) {
+                return api_error(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "not_html",
+                    "Open in browser is available for HTML pages.",
+                );
+            }
+            let preview_url = match st.html_previews.preview_url(&resolved).await {
+                Ok(u) => u,
+                Err(e) => {
+                    return api_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "preview_failed",
+                        e.to_string(),
+                    )
+                }
+            };
+            let _ = open::that(&preview_url);
+            json_ok(json!({ "ok": true, "url": preview_url }))
+        }
+        "editor" => {
+            let wd = PathBuf::from(&ctrl.inner.lock().unwrap().session.config.workdir);
+            let editor = body
+                .get("editor")
+                .and_then(|e| e.as_str())
+                .unwrap_or("code");
+            match open_in_editor(
+                &wd,
+                &json!({
+                    "editor": editor,
+                    "path": resolved.to_string_lossy(),
+                }),
+            ) {
+                Ok(v) => json_ok(v),
+                Err(e) => workbench_err_response(e),
+            }
+        }
+        "reveal" => {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = StdCommand::new("/usr/bin/open")
+                    .arg("-R")
+                    .arg(&resolved)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let dir = resolved.parent().unwrap_or(&resolved);
+                let _ = open::that(dir);
+            }
+            json_ok(json!({ "ok": true }))
+        }
+        "preview" => {
+            #[cfg(target_os = "macos")]
+            {
+                let _ = StdCommand::new("/usr/bin/open")
+                    .args(["-a", "Preview"])
+                    .arg(&resolved)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = open::that(&resolved);
+            }
+            json_ok(json!({ "ok": true }))
+        }
+        "open" => {
+            let _ = open::that(&resolved);
+            json_ok(json!({ "ok": true }))
+        }
+        _ => api_error(
+            StatusCode::BAD_REQUEST,
+            "bad_action",
+            "Unknown file action.",
+        ),
+    }
 }
 
 // Same-origin Tauri v2 Desktop Bridge endpoints (`/api/desktop/*`)
@@ -2000,7 +3472,11 @@ async fn handle_desktop_events(
         return api_error(StatusCode::FORBIDDEN, "forbidden", "Unauthorized");
     }
     let Some(ref bridge) = st.desktop else {
-        return api_error(StatusCode::NOT_FOUND, "no_desktop", "Not running in desktop mode");
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "no_desktop",
+            "Not running in desktop mode",
+        );
     };
     let mut rx = bridge.subscribe_commands();
     let stream = async_stream::stream! {
@@ -2043,7 +3519,11 @@ async fn handle_desktop_post(
         return resp;
     }
     let Some(ref bridge) = st.desktop else {
-        return api_error(StatusCode::NOT_FOUND, "no_desktop", "Not running in desktop mode");
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "no_desktop",
+            "Not running in desktop mode",
+        );
     };
     match action.as_str() {
         "pick-folder" => {
@@ -2087,7 +3567,10 @@ async fn handle_desktop_post(
             json_ok(json!({ "ok": true }))
         }
         "notify" => {
-            let title = body.get("title").and_then(|v| v.as_str()).unwrap_or("Freehand");
+            let title = body
+                .get("title")
+                .and_then(|v| v.as_str())
+                .unwrap_or("Freehand");
             let text = body.get("body").and_then(|v| v.as_str()).unwrap_or("");
             let sid = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
             bridge.notify(title, text, sid);
@@ -2169,16 +3652,16 @@ fn session_to_row(s: &SessionHandle, busy: bool) -> Value {
     })
 }
 
-fn curated_models_for_provider(provider: &str, current: &str) -> Vec<String> {
+pub fn curated_models_for_provider(provider: &str, current: &str) -> Vec<String> {
     let mut list: Vec<String> = match provider {
-        "anthropic" => vec![
+        "anthropic" | "azure-claude" | "vertex-claude" => vec![
             "claude-opus-5-5".into(),
             "claude-sonnet-5-5".into(),
             "claude-opus-4-5".into(),
             "claude-sonnet-4-5".into(),
             "claude-3-7-sonnet-latest".into(),
         ],
-        "openai-responses" => vec![
+        "openai-responses" | "azure" => vec![
             "gpt-6.1-sol".into(),
             "gpt-6-astra".into(),
             "gpt-5".into(),
@@ -2211,8 +3694,74 @@ fn resolve_workbench_dir(st: &AppState, q: &HashMap<String, String>) -> PathBuf 
     st.launch_cwd.clone()
 }
 
+fn resolve_workbench_dir_from_body(st: &AppState, body: &Value) -> PathBuf {
+    if let Some(folder) = body
+        .get("folder")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        return PathBuf::from(folder);
+    }
+    if let Some(sid) = body
+        .get("session")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(ctrl) = st.hub.get_or_load(sid) {
+            return PathBuf::from(&ctrl.inner.lock().unwrap().session.config.workdir);
+        }
+    }
+    st.launch_cwd.clone()
+}
+
+fn resolve_workbench_project(st: &AppState, q: &HashMap<String, String>) -> Option<String> {
+    if let Some(sid) = q.get("session").filter(|s| !s.is_empty()) {
+        if let Ok(ctrl) = st.hub.get_or_load(sid) {
+            return ctrl.inner.lock().unwrap().session.record.project.clone();
+        }
+    }
+    if let Some(folder) = q.get("folder").filter(|s| !s.is_empty()) {
+        let p = PathBuf::from(folder);
+        let canon = fs::canonicalize(&p).unwrap_or(p);
+        let proj = find_git_root(&canon).unwrap_or(canon);
+        return Some(proj.to_string_lossy().to_string());
+    }
+    let proj = find_git_root(&st.launch_cwd).unwrap_or_else(|| st.launch_cwd.clone());
+    Some(proj.to_string_lossy().to_string())
+}
+
+fn resolve_workbench_project_from_body(st: &AppState, body: &Value) -> Option<String> {
+    if let Some(sid) = body
+        .get("session")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(ctrl) = st.hub.get_or_load(sid) {
+            return ctrl.inner.lock().unwrap().session.record.project.clone();
+        }
+    }
+    if let Some(folder) = body
+        .get("folder")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+    {
+        let p = PathBuf::from(folder);
+        let canon = fs::canonicalize(&p).unwrap_or(p);
+        let proj = find_git_root(&canon).unwrap_or(canon);
+        return Some(proj.to_string_lossy().to_string());
+    }
+    None
+}
+
 fn resolve_session_file(ctrl: &SessionController, raw_path: &str) -> PathBuf {
-    let p = PathBuf::from(raw_path);
+    let stripped = raw_path
+        .strip_prefix("file://localhost")
+        .or_else(|| raw_path.strip_prefix("file://"))
+        .unwrap_or(raw_path);
+    let decoded = urlencoding::decode(stripped)
+        .map(|c| c.into_owned())
+        .unwrap_or_else(|_| stripped.to_string());
+    let p = PathBuf::from(&decoded);
     if p.is_absolute() {
         return p;
     }

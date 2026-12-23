@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-notice-ready"
+description = "Enables the notice_ready command without any pre-configured scope."
+commands.allow = ["notice_ready"]
+
+[[permission]]
+identifier = "deny-notice-ready"
+description = "Denies the notice_ready command without any pre-configured scope."
+commands.deny = ["notice_ready"]

@@ -38,6 +38,8 @@ pub struct TranscriptManager {
     pub transcript_sha: String,
     pub saved_len: usize,
     pub edited_pending: bool,
+    last_saved_items: Vec<Value>,
+    last_edit_pair: Option<(Vec<Value>, Vec<Value>)>,
 }
 
 impl TranscriptManager {
@@ -60,23 +62,29 @@ impl TranscriptManager {
                 Ok(items) => {
                     let sha = sha256_hex(&raw);
                     let len = items.len();
+                    let snapshot = items.clone();
                     return Ok(Self {
                         session_dir: session_dir.to_path_buf(),
                         items,
                         transcript_sha: sha,
                         saved_len: len,
                         edited_pending: false,
+                        last_saved_items: snapshot,
+                        last_edit_pair: None,
                     });
                 }
                 Err(_) if lg_path.exists() => {
                     let raw_lg = fs::read(&lg_path)?;
                     if let Ok(items) = parse_transcript_bytes(&raw_lg) {
+                        let snapshot = items.clone();
                         let mut mgr = Self {
                             session_dir: session_dir.to_path_buf(),
                             items,
                             transcript_sha: String::new(),
                             saved_len: 0,
                             edited_pending: false,
+                            last_saved_items: snapshot,
+                            last_edit_pair: None,
                         };
                         mgr.save(true)?;
                         return Ok(mgr);
@@ -92,6 +100,8 @@ impl TranscriptManager {
             transcript_sha: String::new(),
             saved_len: 0,
             edited_pending: false,
+            last_saved_items: Vec::new(),
+            last_edit_pair: None,
         };
         mgr.save(true)?;
         Ok(mgr)
@@ -105,6 +115,7 @@ impl TranscriptManager {
         write_atomic_0600(&t_path, &bytes)?;
         self.transcript_sha = sha256_hex(&bytes);
         self.saved_len = self.items.len();
+        self.last_saved_items = self.items.clone();
 
         if good && !self.edited_pending {
             let lg_path = Self::last_good_path(&self.session_dir);
@@ -135,6 +146,11 @@ impl TranscriptManager {
             }
             Ok(disk_items) => {
                 let before_items = self.saved_len.min(self.items.len());
+                let before_slice = if !self.last_saved_items.is_empty() {
+                    self.last_saved_items.clone()
+                } else {
+                    self.items[..before_items].to_vec()
+                };
                 let tokens_before = estimate_items_tokens(&self.items[..before_items]);
                 let tokens_after = estimate_items_tokens(&disk_items);
                 let tail: Vec<Value> = if self.saved_len < self.items.len() {
@@ -144,6 +160,7 @@ impl TranscriptManager {
                 };
                 let after_items = disk_items.len();
                 let tail_items = tail.len();
+                self.last_edit_pair = Some((before_slice, disk_items.clone()));
                 let mut merged = disk_items;
                 merged.extend(tail);
                 self.items = merged;
@@ -160,6 +177,11 @@ impl TranscriptManager {
                 }
             }
         }
+    }
+
+    /// Takes the `(before_items, after_items)` pair captured by the most recent `load_if_edited()`, if any.
+    pub fn take_last_edit_pair(&mut self) -> Option<(Vec<Value>, Vec<Value>)> {
+        self.last_edit_pair.take()
     }
 
     /// Restores `.state/transcript.last_good.json` when an API provider rejects the model's edited transcript.
@@ -204,7 +226,7 @@ impl TranscriptManager {
 
     pub fn push_user_message(&mut self, provider: &str, text: &str, image_data_urls: &[String]) {
         match provider {
-            "openai-responses" => {
+            "openai-responses" | "azure" => {
                 let mut content = vec![json!({ "type": "input_text", "text": text })];
                 for url in image_data_urls {
                     content.push(json!({
@@ -219,7 +241,7 @@ impl TranscriptManager {
                     "content": content
                 }));
             }
-            "anthropic" => {
+            "anthropic" | "bedrock" | "azure-claude" | "vertex-claude" => {
                 let mut content = Vec::new();
                 for url in image_data_urls {
                     if let Some((mime, b64)) = parse_data_url(url) {
@@ -264,14 +286,14 @@ impl TranscriptManager {
 
     pub fn push_harness_note(&mut self, provider: &str, note: &str) {
         match provider {
-            "openai-responses" => {
+            "openai-responses" | "azure" => {
                 self.items.push(json!({
                     "type": "message",
                     "role": "developer",
                     "content": [{ "type": "input_text", "text": note }]
                 }));
             }
-            "anthropic" => {
+            "anthropic" | "bedrock" | "azure-claude" | "vertex-claude" => {
                 self.items.push(json!({
                     "role": "user",
                     "content": [{ "type": "text", "text": note }]
@@ -288,14 +310,14 @@ impl TranscriptManager {
 
     pub fn push_tool_result(&mut self, provider: &str, call_id: &str, output: &str) {
         match provider {
-            "openai-responses" => {
+            "openai-responses" | "azure" => {
                 self.items.push(json!({
                     "type": "function_call_output",
                     "call_id": call_id,
                     "output": output
                 }));
             }
-            "anthropic" => {
+            "anthropic" | "bedrock" | "azure-claude" | "vertex-claude" => {
                 self.items.push(json!({
                     "role": "user",
                     "content": [{

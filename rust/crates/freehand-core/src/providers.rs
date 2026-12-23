@@ -1,12 +1,18 @@
 use crate::auth::ResolvedCredential;
+use crate::calltrace::CallTrace;
+use crate::cloud_providers::{
+    call_azure_claude, call_azure_openai, call_bedrock_anthropic, call_bedrock_openai,
+    call_copilot_chat, call_vertex_claude, call_vertex_gemini_chat,
+};
 use crate::config::SessionConfig;
+use crate::ws_responses::{should_use_ws_responses, try_openai_responses_ws, WsConnectAttempt};
 use crate::VERSION;
 use anyhow::Result;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -68,6 +74,8 @@ pub fn http_client() -> Result<reqwest::Client> {
         .build()?)
 }
 
+/// Calls the configured LLM provider with exponential backoff retries (100% backward-compatible entry point).
+#[allow(clippy::too_many_arguments)]
 pub async fn call_provider_with_retries(
     cfg: &SessionConfig,
     cred: &ResolvedCredential,
@@ -79,30 +87,230 @@ pub async fn call_provider_with_retries(
     on_retry: impl Fn(u32, Option<u16>, f64, &str),
     cancel: CancellationToken,
 ) -> std::result::Result<ProviderTurnOutput, ProviderError> {
+    let mut ws_disabled = false;
+    call_provider_with_options(
+        cfg,
+        cred,
+        system_prompt,
+        wire_items,
+        tool_spec,
+        session_id,
+        0,
+        None,
+        None,
+        &mut ws_disabled,
+        delta_tx,
+        on_retry,
+        |_, _| {},
+        cancel,
+    )
+    .await
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResolvedRoute {
+    OpenAiResponses,
+    OpenAiChat,
+    Anthropic,
+    Copilot,
+    BedrockAnthropic,
+    BedrockOpenAi,
+    AzureOpenAi,
+    AzureClaude,
+    VertexGemini,
+    VertexClaude,
+}
+
+fn resolve_provider_route(cfg: &SessionConfig) -> ResolvedRoute {
+    let lower_base = cfg.api_base.to_lowercase();
+    match cfg.provider.as_str() {
+        "copilot" => ResolvedRoute::Copilot,
+        "bedrock" => ResolvedRoute::BedrockAnthropic,
+        "bedrock-openai" => ResolvedRoute::BedrockOpenAi,
+        "azure" => ResolvedRoute::AzureOpenAi,
+        "azure-claude" => ResolvedRoute::AzureClaude,
+        "vertex" => ResolvedRoute::VertexGemini,
+        "vertex-claude" => ResolvedRoute::VertexClaude,
+        "openai-responses" => {
+            if lower_base.contains(".openai.azure.com") {
+                ResolvedRoute::AzureOpenAi
+            } else {
+                ResolvedRoute::OpenAiResponses
+            }
+        }
+        "anthropic" => {
+            if lower_base.contains(".amazonaws.com") {
+                ResolvedRoute::BedrockAnthropic
+            } else if lower_base.contains(".services.ai.azure.com") {
+                ResolvedRoute::AzureClaude
+            } else if cfg.auth == "google" || lower_base.contains("aiplatform.googleapis.com") {
+                ResolvedRoute::VertexClaude
+            } else {
+                ResolvedRoute::Anthropic
+            }
+        }
+        _ => {
+            if lower_base.contains(".amazonaws.com") {
+                ResolvedRoute::BedrockOpenAi
+            } else if lower_base.contains(".openai.azure.com") {
+                ResolvedRoute::AzureOpenAi
+            } else if cfg.auth == "google" || lower_base.contains("aiplatform.googleapis.com") {
+                ResolvedRoute::VertexGemini
+            } else {
+                ResolvedRoute::OpenAiChat
+            }
+        }
+    }
+}
+
+fn build_trace_request_body(
+    route: ResolvedRoute,
+    cfg: &SessionConfig,
+    cred: &ResolvedCredential,
+    system_prompt: &str,
+    wire_items: &[Value],
+    tool_spec: &Value,
+) -> (Value, &'static str) {
+    match route {
+        ResolvedRoute::OpenAiResponses => (
+            build_openai_responses_payload(cfg, cred, system_prompt, wire_items, tool_spec),
+            "input",
+        ),
+        ResolvedRoute::AzureOpenAi if cfg.provider != "openai-chat" => (
+            build_openai_responses_payload(cfg, cred, system_prompt, wire_items, tool_spec),
+            "input",
+        ),
+        ResolvedRoute::Anthropic
+        | ResolvedRoute::BedrockAnthropic
+        | ResolvedRoute::AzureClaude
+        | ResolvedRoute::VertexClaude => (
+            build_anthropic_payload(cfg, system_prompt, wire_items, tool_spec),
+            "messages",
+        ),
+        ResolvedRoute::OpenAiChat
+        | ResolvedRoute::Copilot
+        | ResolvedRoute::BedrockOpenAi
+        | ResolvedRoute::AzureOpenAi
+        | ResolvedRoute::VertexGemini => (
+            build_openai_chat_payload(cfg, system_prompt, wire_items, tool_spec),
+            "messages",
+        ),
+    }
+}
+
+/// Full-featured provider dispatcher supporting WebSocket Responses + mid-turn steering + HTTPS SSE fallback,
+/// cloud providers (Copilot, Bedrock SigV4/Bearer, Azure, Vertex AI), and lossless `CallTrace` recording.
+#[allow(clippy::too_many_arguments)]
+pub async fn call_provider_with_options(
+    cfg: &SessionConfig,
+    cred: &ResolvedCredential,
+    system_prompt: &str,
+    wire_items: &[Value],
+    tool_spec: &Value,
+    session_id: &str,
+    turn: u64,
+    mut trace: Option<&mut CallTrace>,
+    mut steer_rx: Option<&mut mpsc::UnboundedReceiver<String>>,
+    ws_disabled: &mut bool,
+    delta_tx: mpsc::UnboundedSender<StreamDelta>,
+    on_retry: impl Fn(u32, Option<u16>, f64, &str),
+    mut on_transport_fallback: impl FnMut(&str, &str),
+    cancel: CancellationToken,
+) -> std::result::Result<ProviderTurnOutput, ProviderError> {
     let client = http_client().map_err(|e| ProviderError::Transport(e.to_string()))?;
     let max_retries = 4u32;
     let mut attempt = 0u32;
+    let route = resolve_provider_route(cfg);
 
     loop {
         if cancel.is_cancelled() {
             return Err(ProviderError::Cancelled);
         }
-        let res = match cfg.provider.as_str() {
-            "openai-responses" => {
-                call_openai_responses(
-                    &client,
-                    cfg,
-                    cred,
-                    system_prompt,
-                    wire_items,
-                    tool_spec,
-                    session_id,
-                    &delta_tx,
-                    &cancel,
-                )
-                .await
+
+        let req_trace_n = if let Some(ref mut tr) = trace {
+            let (trace_body, items_key) =
+                build_trace_request_body(route, cfg, cred, system_prompt, wire_items, tool_spec);
+            tr.record_request(&trace_body, items_key, turn).ok()
+        } else {
+            None
+        };
+        let call_started = Instant::now();
+
+        let res = match route {
+            ResolvedRoute::OpenAiResponses => {
+                if should_use_ws_responses(cfg, steer_rx.is_some(), *ws_disabled) {
+                    let srx = steer_rx.as_deref_mut();
+                    match try_openai_responses_ws(
+                        cfg,
+                        cred,
+                        system_prompt,
+                        wire_items,
+                        tool_spec,
+                        session_id,
+                        &delta_tx,
+                        srx,
+                        &cancel,
+                    )
+                    .await
+                    {
+                        WsConnectAttempt::Success(out) => Ok(out),
+                        WsConnectAttempt::Fatal(err) => Err(err),
+                        WsConnectAttempt::FallbackToHttp { message, detail } => {
+                            *ws_disabled = true;
+                            on_transport_fallback(&message, &detail);
+                            if cfg.api_base.starts_with("ws://")
+                                || cfg.api_base.starts_with("wss://")
+                            {
+                                let mut http_cfg = cfg.clone();
+                                if let Some(rest) = http_cfg.api_base.strip_prefix("wss://") {
+                                    http_cfg.api_base = format!("https://{rest}");
+                                } else if let Some(rest) = http_cfg.api_base.strip_prefix("ws://") {
+                                    http_cfg.api_base = format!("http://{rest}");
+                                }
+                                call_openai_responses(
+                                    &client,
+                                    &http_cfg,
+                                    cred,
+                                    system_prompt,
+                                    wire_items,
+                                    tool_spec,
+                                    session_id,
+                                    &delta_tx,
+                                    &cancel,
+                                )
+                                .await
+                            } else {
+                                call_openai_responses(
+                                    &client,
+                                    cfg,
+                                    cred,
+                                    system_prompt,
+                                    wire_items,
+                                    tool_spec,
+                                    session_id,
+                                    &delta_tx,
+                                    &cancel,
+                                )
+                                .await
+                            }
+                        }
+                    }
+                } else {
+                    call_openai_responses(
+                        &client,
+                        cfg,
+                        cred,
+                        system_prompt,
+                        wire_items,
+                        tool_spec,
+                        session_id,
+                        &delta_tx,
+                        &cancel,
+                    )
+                    .await
+                }
             }
-            "anthropic" => {
+            ResolvedRoute::Anthropic => {
                 call_anthropic_messages(
                     &client,
                     cfg,
@@ -115,7 +323,100 @@ pub async fn call_provider_with_retries(
                 )
                 .await
             }
-            _ => {
+            ResolvedRoute::Copilot => {
+                call_copilot_chat(
+                    &client,
+                    cfg,
+                    cred,
+                    system_prompt,
+                    wire_items,
+                    tool_spec,
+                    session_id,
+                    &delta_tx,
+                    &cancel,
+                )
+                .await
+            }
+            ResolvedRoute::BedrockAnthropic => {
+                call_bedrock_anthropic(
+                    &client,
+                    cfg,
+                    cred,
+                    system_prompt,
+                    wire_items,
+                    tool_spec,
+                    &delta_tx,
+                    &cancel,
+                )
+                .await
+            }
+            ResolvedRoute::BedrockOpenAi => {
+                call_bedrock_openai(
+                    &client,
+                    cfg,
+                    cred,
+                    system_prompt,
+                    wire_items,
+                    tool_spec,
+                    &delta_tx,
+                    &cancel,
+                )
+                .await
+            }
+            ResolvedRoute::AzureOpenAi => {
+                call_azure_openai(
+                    &client,
+                    cfg,
+                    cred,
+                    system_prompt,
+                    wire_items,
+                    tool_spec,
+                    session_id,
+                    &delta_tx,
+                    &cancel,
+                )
+                .await
+            }
+            ResolvedRoute::AzureClaude => {
+                call_azure_claude(
+                    &client,
+                    cfg,
+                    cred,
+                    system_prompt,
+                    wire_items,
+                    tool_spec,
+                    &delta_tx,
+                    &cancel,
+                )
+                .await
+            }
+            ResolvedRoute::VertexGemini => {
+                call_vertex_gemini_chat(
+                    &client,
+                    cfg,
+                    cred,
+                    system_prompt,
+                    wire_items,
+                    tool_spec,
+                    &delta_tx,
+                    &cancel,
+                )
+                .await
+            }
+            ResolvedRoute::VertexClaude => {
+                call_vertex_claude(
+                    &client,
+                    cfg,
+                    cred,
+                    system_prompt,
+                    wire_items,
+                    tool_spec,
+                    &delta_tx,
+                    &cancel,
+                )
+                .await
+            }
+            ResolvedRoute::OpenAiChat => {
                 call_openai_chat(
                     &client,
                     cfg,
@@ -131,10 +432,30 @@ pub async fn call_provider_with_retries(
             }
         };
 
+        let latency_s = call_started.elapsed().as_secs_f64();
+
         match res {
-            Ok(out) => return Ok(out),
-            Err(ProviderError::Cancelled) => return Err(ProviderError::Cancelled),
+            Ok(out) => {
+                if let (Some(ref mut tr), Some(n)) = (&mut trace, req_trace_n) {
+                    let _ = tr.record_response_ok(
+                        n,
+                        latency_s,
+                        &out.new_transcript_items,
+                        &out.usage,
+                    );
+                }
+                return Ok(out);
+            }
+            Err(ProviderError::Cancelled) => {
+                if let (Some(ref mut tr), Some(n)) = (&mut trace, req_trace_n) {
+                    let _ = tr.record_response_err(n, latency_s, None, "interrupted");
+                }
+                return Err(ProviderError::Cancelled);
+            }
             Err(ProviderError::TranscriptRejected { status, body }) => {
+                if let (Some(ref mut tr), Some(n)) = (&mut trace, req_trace_n) {
+                    let _ = tr.record_response_err(n, latency_s, Some(status), &body);
+                }
                 return Err(ProviderError::TranscriptRejected { status, body });
             }
             Err(err) => {
@@ -147,6 +468,9 @@ pub async fn call_provider_with_retries(
                     ProviderError::Transport(msg) => (true, None, msg.clone()),
                     _ => (false, None, err.to_string()),
                 };
+                if let (Some(ref mut tr), Some(n)) = (&mut trace, req_trace_n) {
+                    let _ = tr.record_response_err(n, latency_s, status, &detail);
+                }
                 if !retryable || attempt >= max_retries {
                     return Err(err);
                 }
@@ -162,17 +486,25 @@ pub async fn call_provider_with_retries(
     }
 }
 
-fn classify_http_error(status: u16, body: String) -> ProviderError {
+pub(crate) fn classify_http_error(status: u16, body: String) -> ProviderError {
     let lower = body.to_lowercase();
-    if status == 400
-        || (status == 422
-            && (lower.contains("messages[")
-                || lower.contains("input[")
-                || lower.contains("tool_call")
-                || lower.contains("tool_use")
-                || lower.contains("missing field")
-                || lower.contains("invalid type")))
-        || lower.contains("no tool call found for function call output")
+    // Do not misclassify context-length-exceeded HTTP 400 as a broken transcript syntax edit
+    let is_context_overflow = status == 413
+        || lower.contains("context_length_exceeded")
+        || lower.contains("maximum context length")
+        || lower.contains("prompt is too long")
+        || lower.contains("context window exceed");
+
+    if !is_context_overflow
+        && (status == 400
+            || (status == 422
+                && (lower.contains("messages[")
+                    || lower.contains("input[")
+                    || lower.contains("tool_call")
+                    || lower.contains("tool_use")
+                    || lower.contains("missing field")
+                    || lower.contains("invalid type")))
+            || lower.contains("no tool call found for function call output"))
     {
         return ProviderError::TranscriptRejected { status, body };
     }
@@ -184,20 +516,13 @@ fn classify_http_error(status: u16, body: String) -> ProviderError {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn call_openai_responses(
-    client: &reqwest::Client,
+pub(crate) fn build_openai_responses_payload(
     cfg: &SessionConfig,
     cred: &ResolvedCredential,
     system_prompt: &str,
     wire_items: &[Value],
     tool_spec: &Value,
-    session_id: &str,
-    delta_tx: &mpsc::UnboundedSender<StreamDelta>,
-    cancel: &CancellationToken,
-) -> std::result::Result<ProviderTurnOutput, ProviderError> {
-    let url = format!("{}/responses", cfg.api_base.trim_end_matches('/'));
-
+) -> Value {
     // Strip server-assigned `id` from sendable items so edited transcripts never trip ID ownership checks
     let clean_input: Vec<Value> = wire_items
         .iter()
@@ -215,12 +540,15 @@ async fn call_openai_responses(
         "model": cfg.model,
         "instructions": system_prompt,
         "input": clean_input,
-        "tools": [tool_spec],
-        "parallel_tool_calls": true,
         "store": false,
         "include": ["reasoning.encrypted_content"],
         "stream": true,
     });
+
+    if !tool_spec.is_null() {
+        payload["tools"] = json!([tool_spec]);
+        payload["parallel_tool_calls"] = json!(true);
+    }
 
     if !cfg.reasoning_effort.is_empty() && cfg.reasoning_effort != "none" {
         payload["reasoning"] = json!({
@@ -233,27 +561,78 @@ async fn call_openai_responses(
             payload["max_output_tokens"] = json!(max_out);
         }
     }
+    payload
+}
 
-    let mut req = client
-        .post(&url)
-        .header("Content-Type", "application/json")
-        .header("Accept", "text/event-stream")
-        .header("session_id", session_id);
-    if !cred.token.is_empty() {
-        req = req.bearer_auth(&cred.token);
+pub(crate) fn finalize_openai_responses_items(
+    items: Vec<Value>,
+    mut assistant_text: String,
+    reasoning_text: String,
+    usage: TokenUsage,
+) -> ProviderTurnOutput {
+    let mut new_items = Vec::new();
+    let mut tool_calls = Vec::new();
+    for item in items {
+        let item_type = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        if item_type == "function_call" {
+            let call_id = item
+                .get("call_id")
+                .or_else(|| item.get("id"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("call_0")
+                .to_string();
+            let name = item
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("bash")
+                .to_string();
+            let arguments = item
+                .get("arguments")
+                .and_then(|v| v.as_str())
+                .unwrap_or("{}")
+                .to_string();
+            tool_calls.push(ToolCallRequest {
+                call_id,
+                name,
+                arguments,
+            });
+        } else if item_type == "message"
+            && item.get("role").and_then(|r| r.as_str()) == Some("assistant")
+            && assistant_text.is_empty()
+        {
+            if let Some(arr) = item.get("content").and_then(|c| c.as_array()) {
+                for part in arr {
+                    if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                        assistant_text.push_str(t);
+                    }
+                }
+            }
+        }
+        new_items.push(item);
     }
 
-    let resp = tokio::select! {
-        r = req.json(&payload).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
-        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-    };
-
-    let status = resp.status().as_u16();
-    if !resp.status().is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(classify_http_error(status, body));
+    if new_items.is_empty() && !assistant_text.is_empty() {
+        new_items.push(json!({
+            "type": "message",
+            "role": "assistant",
+            "content": [{ "type": "output_text", "text": assistant_text }]
+        }));
     }
 
+    ProviderTurnOutput {
+        new_transcript_items: new_items,
+        assistant_text,
+        reasoning_text,
+        tool_calls,
+        usage,
+    }
+}
+
+pub(crate) async fn parse_openai_responses_sse_response(
+    resp: reqwest::Response,
+    delta_tx: &mpsc::UnboundedSender<StreamDelta>,
+    cancel: &CancellationToken,
+) -> std::result::Result<ProviderTurnOutput, ProviderError> {
     let mut items_by_idx: BTreeMap<usize, Value> = BTreeMap::new();
     let mut assistant_text = String::new();
     let mut reasoning_text = String::new();
@@ -312,19 +691,15 @@ async fn call_openai_responses(
                             }
                         }
                         if let Some(u) = resp_obj.get("usage") {
-                            usage.input_tokens = u
-                                .get("input_tokens")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0);
+                            usage.input_tokens =
+                                u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                             usage.cached_tokens = u
                                 .get("input_tokens_details")
                                 .and_then(|d| d.get("cached_tokens"))
                                 .and_then(|v| v.as_u64())
                                 .unwrap_or(0);
-                            usage.output_tokens = u
-                                .get("output_tokens")
-                                .and_then(|v| v.as_u64())
-                                .unwrap_or(0);
+                            usage.output_tokens =
+                                u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                         }
                     }
                 }
@@ -347,63 +722,16 @@ async fn call_openai_responses(
         }
     }
 
-    let mut new_items = Vec::new();
-    let mut tool_calls = Vec::new();
-    for item in items_by_idx.into_values() {
-        let item_type = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
-        if item_type == "function_call" {
-            let call_id = item
-                .get("call_id")
-                .or_else(|| item.get("id"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("call_0")
-                .to_string();
-            let name = item
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("bash")
-                .to_string();
-            let arguments = item
-                .get("arguments")
-                .and_then(|v| v.as_str())
-                .unwrap_or("{}")
-                .to_string();
-            tool_calls.push(ToolCallRequest {
-                call_id,
-                name,
-                arguments,
-            });
-        } else if item_type == "message" && assistant_text.is_empty() {
-            if let Some(arr) = item.get("content").and_then(|c| c.as_array()) {
-                for part in arr {
-                    if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
-                        assistant_text.push_str(t);
-                    }
-                }
-            }
-        }
-        new_items.push(item);
-    }
-
-    if new_items.is_empty() && !assistant_text.is_empty() {
-        new_items.push(json!({
-            "type": "message",
-            "role": "assistant",
-            "content": [{ "type": "output_text", "text": assistant_text }]
-        }));
-    }
-
-    Ok(ProviderTurnOutput {
-        new_transcript_items: new_items,
+    Ok(finalize_openai_responses_items(
+        items_by_idx.into_values().collect(),
         assistant_text,
         reasoning_text,
-        tool_calls,
         usage,
-    })
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn call_openai_chat(
+async fn call_openai_responses(
     client: &reqwest::Client,
     cfg: &SessionConfig,
     cred: &ResolvedCredential,
@@ -414,66 +742,22 @@ async fn call_openai_chat(
     delta_tx: &mpsc::UnboundedSender<StreamDelta>,
     cancel: &CancellationToken,
 ) -> std::result::Result<ProviderTurnOutput, ProviderError> {
-    let url = format!("{}/chat/completions", cfg.api_base.trim_end_matches('/'));
-    let chat_tool = json!({
-        "type": "function",
-        "function": {
-            "name": tool_spec["name"],
-            "description": tool_spec["description"],
-            "parameters": tool_spec["parameters"],
-        }
-    });
-
-    let mut messages = Vec::with_capacity(wire_items.len() + 1);
-    messages.push(json!({ "role": "system", "content": system_prompt }));
-    messages.extend(wire_items.iter().cloned());
-
-    let mut payload = json!({
-        "model": cfg.model,
-        "messages": messages,
-        "tools": [chat_tool],
-        "stream": true,
-        "stream_options": { "include_usage": true },
-    });
-    if let Some(max_out) = cfg.max_output_tokens {
-        payload["max_completion_tokens"] = json!(max_out);
-    }
+    let url = format!("{}/responses", cfg.api_base.trim_end_matches('/'));
+    let payload = build_openai_responses_payload(cfg, cred, system_prompt, wire_items, tool_spec);
 
     let mut req = client
         .post(&url)
         .header("Content-Type", "application/json")
-        .header("x-session-id", session_id);
+        .header("Accept", "text/event-stream")
+        .header("session_id", session_id);
     if !cred.token.is_empty() {
         req = req.bearer_auth(&cred.token);
     }
 
-    let mut resp = tokio::select! {
+    let resp = tokio::select! {
         r = req.json(&payload).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
     };
-
-    // Fallback if endpoint dislikes `stream_options`
-    if resp.status().as_u16() == 400 {
-        let body = resp.text().await.unwrap_or_default();
-        if body.contains("stream_options") {
-            if let Some(obj) = payload.as_object_mut() {
-                obj.remove("stream_options");
-            }
-            let mut req2 = client
-                .post(&url)
-                .header("Content-Type", "application/json");
-            if !cred.token.is_empty() {
-                req2 = req2.bearer_auth(&cred.token);
-            }
-            resp = req2
-                .json(&payload)
-                .send()
-                .await
-                .map_err(|e| ProviderError::Transport(e.to_string()))?;
-        } else {
-            return Err(classify_http_error(400, body));
-        }
-    }
 
     let status = resp.status().as_u16();
     if !resp.status().is_success() {
@@ -481,6 +765,47 @@ async fn call_openai_chat(
         return Err(classify_http_error(status, body));
     }
 
+    parse_openai_responses_sse_response(resp, delta_tx, cancel).await
+}
+
+pub(crate) fn build_openai_chat_payload(
+    cfg: &SessionConfig,
+    system_prompt: &str,
+    wire_items: &[Value],
+    tool_spec: &Value,
+) -> Value {
+    let mut messages = Vec::with_capacity(wire_items.len() + 1);
+    messages.push(json!({ "role": "system", "content": system_prompt }));
+    messages.extend(wire_items.iter().cloned());
+
+    let mut payload = json!({
+        "model": cfg.model,
+        "messages": messages,
+        "stream": true,
+        "stream_options": { "include_usage": true },
+    });
+    if !tool_spec.is_null() {
+        let chat_tool = json!({
+            "type": "function",
+            "function": {
+                "name": tool_spec["name"],
+                "description": tool_spec["description"],
+                "parameters": tool_spec["parameters"],
+            }
+        });
+        payload["tools"] = json!([chat_tool]);
+    }
+    if let Some(max_out) = cfg.max_output_tokens {
+        payload["max_completion_tokens"] = json!(max_out);
+    }
+    payload
+}
+
+pub(crate) async fn parse_openai_chat_sse_response(
+    resp: reqwest::Response,
+    delta_tx: &mpsc::UnboundedSender<StreamDelta>,
+    cancel: &CancellationToken,
+) -> std::result::Result<ProviderTurnOutput, ProviderError> {
     #[derive(Default)]
     struct PartialCall {
         id: String,
@@ -560,7 +885,8 @@ async fn call_openai_chat(
             }
             if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                 for (pos, tc) in tcs.iter().enumerate() {
-                    let idx = tc.get("index").and_then(|i| i.as_u64()).unwrap_or(pos as u64) as usize;
+                    let idx =
+                        tc.get("index").and_then(|i| i.as_u64()).unwrap_or(pos as u64) as usize;
                     let entry = calls_by_idx.entry(idx).or_default();
                     if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
                         if !id.is_empty() {
@@ -635,29 +961,69 @@ async fn call_openai_chat(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn call_anthropic_messages(
+async fn call_openai_chat(
     client: &reqwest::Client,
     cfg: &SessionConfig,
     cred: &ResolvedCredential,
     system_prompt: &str,
     wire_items: &[Value],
     tool_spec: &Value,
+    session_id: &str,
     delta_tx: &mpsc::UnboundedSender<StreamDelta>,
     cancel: &CancellationToken,
 ) -> std::result::Result<ProviderTurnOutput, ProviderError> {
-    let base = cfg.api_base.trim_end_matches('/');
-    let url = if base.ends_with("/v1") {
-        format!("{base}/messages")
-    } else {
-        format!("{base}/v1/messages")
+    let url = format!("{}/chat/completions", cfg.api_base.trim_end_matches('/'));
+    let mut payload = build_openai_chat_payload(cfg, system_prompt, wire_items, tool_spec);
+
+    let mut req = client
+        .post(&url)
+        .header("Content-Type", "application/json")
+        .header("x-session-id", session_id);
+    if !cred.token.is_empty() {
+        req = req.bearer_auth(&cred.token);
+    }
+
+    let mut resp = tokio::select! {
+        r = req.json(&payload).send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
+        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
     };
 
-    let anth_tool = json!({
-        "name": tool_spec["name"],
-        "description": tool_spec["description"],
-        "input_schema": tool_spec["parameters"],
-    });
+    // Fallback if endpoint dislikes `stream_options`
+    if resp.status().as_u16() == 400 {
+        let body = resp.text().await.unwrap_or_default();
+        if body.contains("stream_options") {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.remove("stream_options");
+            }
+            let mut req2 = client.post(&url).header("Content-Type", "application/json");
+            if !cred.token.is_empty() {
+                req2 = req2.bearer_auth(&cred.token);
+            }
+            resp = req2
+                .json(&payload)
+                .send()
+                .await
+                .map_err(|e| ProviderError::Transport(e.to_string()))?;
+        } else {
+            return Err(classify_http_error(400, body));
+        }
+    }
 
+    let status = resp.status().as_u16();
+    if !resp.status().is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(classify_http_error(status, body));
+    }
+
+    parse_openai_chat_sse_response(resp, delta_tx, cancel).await
+}
+
+pub(crate) fn build_anthropic_payload(
+    cfg: &SessionConfig,
+    system_prompt: &str,
+    wire_items: &[Value],
+    tool_spec: &Value,
+) -> Value {
     let messages = merge_anthropic_messages(wire_items);
     let max_tokens = cfg.max_output_tokens.unwrap_or(32_000);
 
@@ -670,14 +1036,20 @@ async fn call_anthropic_messages(
             "cache_control": { "type": "ephemeral" }
         }],
         "messages": messages,
-        "tools": [anth_tool],
         "stream": true,
     });
 
+    if !tool_spec.is_null() {
+        let anth_tool = json!({
+            "name": tool_spec["name"],
+            "description": tool_spec["description"],
+            "input_schema": tool_spec["parameters"],
+        });
+        payload["tools"] = json!([anth_tool]);
+    }
+
     if cfg.reasoning_effort != "none"
-        && (cfg.model.contains("3-7")
-            || cfg.model.contains("4")
-            || cfg.model.contains("5"))
+        && (cfg.model.contains("3-7") || cfg.model.contains("4") || cfg.model.contains("5"))
     {
         let budget = match cfg.reasoning_effort.as_str() {
             "low" => 2048,
@@ -691,42 +1063,231 @@ async fn call_anthropic_messages(
             });
         }
     }
+    payload
+}
 
-    let resp = tokio::select! {
-        r = client
-            .post(&url)
-            .header("Content-Type", "application/json")
-            .header("x-api-key", &cred.token)
-            .header("anthropic-version", "2023-06-01")
-            .json(&payload)
-            .send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
-        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-    };
+struct AnthBlock {
+    kind: String,
+    text: String,
+    thinking: String,
+    signature: String,
+    id: String,
+    name: String,
+    input_json: String,
+}
 
-    let status = resp.status().as_u16();
-    if !resp.status().is_success() {
-        let body = resp.text().await.unwrap_or_default();
-        return Err(classify_http_error(status, body));
+#[derive(Default)]
+struct AnthStreamAccumulator {
+    blocks: BTreeMap<usize, AnthBlock>,
+    assistant_text: String,
+    reasoning_text: String,
+    raw_in: u64,
+    cache_read: u64,
+    cache_create: u64,
+    out_tok: u64,
+}
+
+impl AnthStreamAccumulator {
+    fn feed_event(
+        &mut self,
+        ev: &Value,
+        delta_tx: &mpsc::UnboundedSender<StreamDelta>,
+    ) -> std::result::Result<(), ProviderError> {
+        let ev_type = ev.get("type").and_then(|t| t.as_str()).unwrap_or("");
+        match ev_type {
+            "message_start" => {
+                if let Some(u) = ev.get("message").and_then(|m| m.get("usage")) {
+                    self.raw_in = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                    self.cache_read = u
+                        .get("cache_read_input_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    self.cache_create = u
+                        .get("cache_creation_input_tokens")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    self.out_tok = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
+                }
+            }
+            "content_block_start" => {
+                let idx = ev.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                if let Some(cb) = ev.get("content_block") {
+                    let kind = cb
+                        .get("type")
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("text")
+                        .to_string();
+                    self.blocks.insert(
+                        idx,
+                        AnthBlock {
+                            kind,
+                            text: cb
+                                .get("text")
+                                .and_then(|t| t.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            thinking: cb
+                                .get("thinking")
+                                .and_then(|t| t.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            signature: cb
+                                .get("signature")
+                                .and_then(|t| t.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            id: cb
+                                .get("id")
+                                .and_then(|t| t.as_str())
+                                .unwrap_or("")
+                                .to_string(),
+                            name: cb
+                                .get("name")
+                                .and_then(|t| t.as_str())
+                                .unwrap_or("bash")
+                                .to_string(),
+                            input_json: String::new(),
+                        },
+                    );
+                }
+            }
+            "content_block_delta" => {
+                let idx = ev.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
+                if let (Some(blk), Some(d)) = (self.blocks.get_mut(&idx), ev.get("delta")) {
+                    match d.get("type").and_then(|t| t.as_str()).unwrap_or("") {
+                        "text_delta" => {
+                            if let Some(t) = d.get("text").and_then(|v| v.as_str()) {
+                                blk.text.push_str(t);
+                                self.assistant_text.push_str(t);
+                                let _ = delta_tx.send(StreamDelta::Text(t.to_string()));
+                            }
+                        }
+                        "thinking_delta" => {
+                            if let Some(t) = d.get("thinking").and_then(|v| v.as_str()) {
+                                blk.thinking.push_str(t);
+                                self.reasoning_text.push_str(t);
+                                let _ = delta_tx.send(StreamDelta::Reasoning(t.to_string()));
+                            }
+                        }
+                        "signature_delta" => {
+                            if let Some(s) = d.get("signature").and_then(|v| v.as_str()) {
+                                blk.signature.push_str(s);
+                            }
+                        }
+                        "input_json_delta" => {
+                            if let Some(p) = d.get("partial_json").and_then(|v| v.as_str()) {
+                                blk.input_json.push_str(p);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "content_block_stop" => {
+                let _ = delta_tx.send(StreamDelta::BlockEnd);
+            }
+            "message_delta" => {
+                if let Some(u) = ev.get("usage") {
+                    if let Some(o) = u.get("output_tokens").and_then(|v| v.as_u64()) {
+                        self.out_tok = o;
+                    }
+                }
+            }
+            "error" => {
+                return Err(classify_http_error(400, ev.to_string()));
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
-    struct AnthBlock {
-        kind: String,
-        text: String,
-        thinking: String,
-        signature: String,
-        id: String,
-        name: String,
-        input_json: String,
+    fn finish(self) -> ProviderTurnOutput {
+        let mut content_arr = Vec::new();
+        let mut tool_calls = Vec::new();
+        for blk in self.blocks.into_values() {
+            match blk.kind.as_str() {
+                "thinking" => {
+                    content_arr.push(json!({
+                        "type": "thinking",
+                        "thinking": blk.thinking,
+                        "signature": blk.signature,
+                    }));
+                }
+                "tool_use" => {
+                    let args_str = if blk.input_json.trim().is_empty() {
+                        "{}".to_string()
+                    } else {
+                        blk.input_json
+                    };
+                    let parsed_input: Value =
+                        serde_json::from_str(&args_str).unwrap_or_else(|_| json!({}));
+                    content_arr.push(json!({
+                        "type": "tool_use",
+                        "id": blk.id,
+                        "name": blk.name,
+                        "input": parsed_input,
+                    }));
+                    tool_calls.push(ToolCallRequest {
+                        call_id: blk.id,
+                        name: blk.name,
+                        arguments: args_str,
+                    });
+                }
+                _ => {
+                    if !blk.text.is_empty() {
+                        content_arr.push(json!({
+                            "type": "text",
+                            "text": blk.text,
+                        }));
+                    }
+                }
+            }
+        }
+
+        let usage = TokenUsage {
+            input_tokens: self.raw_in + self.cache_read + self.cache_create,
+            cached_tokens: self.cache_read,
+            cache_write_tokens: self.cache_create,
+            output_tokens: self.out_tok,
+            direct_cost_usd: None,
+        };
+
+        ProviderTurnOutput {
+            new_transcript_items: vec![json!({
+                "role": "assistant",
+                "content": content_arr
+            })],
+            assistant_text: self.assistant_text,
+            reasoning_text: self.reasoning_text,
+            tool_calls,
+            usage,
+        }
     }
+}
 
-    let mut blocks: BTreeMap<usize, AnthBlock> = BTreeMap::new();
-    let mut assistant_text = String::new();
-    let mut reasoning_text = String::new();
-    let mut raw_in = 0u64;
-    let mut cache_read = 0u64;
-    let mut cache_create = 0u64;
-    let mut out_tok = 0u64;
+pub(crate) fn parse_anthropic_sse_bytes(
+    raw_sse: &[u8],
+    delta_tx: &mpsc::UnboundedSender<StreamDelta>,
+) -> std::result::Result<ProviderTurnOutput, ProviderError> {
+    let mut sse = SseLineParser::default();
+    let mut acc = AnthStreamAccumulator::default();
+    for (_ev_name, data) in sse.feed(raw_sse) {
+        if data.is_empty() {
+            continue;
+        }
+        if let Ok(ev) = serde_json::from_str::<Value>(&data) {
+            acc.feed_event(&ev, delta_tx)?;
+        }
+    }
+    Ok(acc.finish())
+}
 
+pub(crate) async fn parse_anthropic_sse_response(
+    resp: reqwest::Response,
+    delta_tx: &mpsc::UnboundedSender<StreamDelta>,
+    cancel: &CancellationToken,
+) -> std::result::Result<ProviderTurnOutput, ProviderError> {
+    let mut acc = AnthStreamAccumulator::default();
     let mut sse = SseLineParser::default();
     let mut stream = resp.bytes_stream();
 
@@ -746,179 +1307,55 @@ async fn call_anthropic_messages(
             let Ok(ev) = serde_json::from_str::<Value>(&data) else {
                 continue;
             };
-            let ev_type = ev.get("type").and_then(|t| t.as_str()).unwrap_or("");
-            match ev_type {
-                "message_start" => {
-                    if let Some(u) = ev.get("message").and_then(|m| m.get("usage")) {
-                        raw_in = u.get("input_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                        cache_read = u
-                            .get("cache_read_input_tokens")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        cache_create = u
-                            .get("cache_creation_input_tokens")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0);
-                        out_tok = u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
-                    }
-                }
-                "content_block_start" => {
-                    let idx = ev.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
-                    if let Some(cb) = ev.get("content_block") {
-                        let kind = cb
-                            .get("type")
-                            .and_then(|t| t.as_str())
-                            .unwrap_or("text")
-                            .to_string();
-                        blocks.insert(
-                            idx,
-                            AnthBlock {
-                                kind,
-                                text: cb
-                                    .get("text")
-                                    .and_then(|t| t.as_str())
-                                    .unwrap_or("")
-                                    .to_string(),
-                                thinking: cb
-                                    .get("thinking")
-                                    .and_then(|t| t.as_str())
-                                    .unwrap_or("")
-                                    .to_string(),
-                                signature: cb
-                                    .get("signature")
-                                    .and_then(|t| t.as_str())
-                                    .unwrap_or("")
-                                    .to_string(),
-                                id: cb
-                                    .get("id")
-                                    .and_then(|t| t.as_str())
-                                    .unwrap_or("")
-                                    .to_string(),
-                                name: cb
-                                    .get("name")
-                                    .and_then(|t| t.as_str())
-                                    .unwrap_or("bash")
-                                    .to_string(),
-                                input_json: String::new(),
-                            },
-                        );
-                    }
-                }
-                "content_block_delta" => {
-                    let idx = ev.get("index").and_then(|i| i.as_u64()).unwrap_or(0) as usize;
-                    if let (Some(blk), Some(d)) = (blocks.get_mut(&idx), ev.get("delta")) {
-                        match d.get("type").and_then(|t| t.as_str()).unwrap_or("") {
-                            "text_delta" => {
-                                if let Some(t) = d.get("text").and_then(|v| v.as_str()) {
-                                    blk.text.push_str(t);
-                                    assistant_text.push_str(t);
-                                    let _ = delta_tx.send(StreamDelta::Text(t.to_string()));
-                                }
-                            }
-                            "thinking_delta" => {
-                                if let Some(t) = d.get("thinking").and_then(|v| v.as_str()) {
-                                    blk.thinking.push_str(t);
-                                    reasoning_text.push_str(t);
-                                    let _ = delta_tx.send(StreamDelta::Reasoning(t.to_string()));
-                                }
-                            }
-                            "signature_delta" => {
-                                if let Some(s) = d.get("signature").and_then(|v| v.as_str()) {
-                                    blk.signature.push_str(s);
-                                }
-                            }
-                            "input_json_delta" => {
-                                if let Some(p) = d.get("partial_json").and_then(|v| v.as_str()) {
-                                    blk.input_json.push_str(p);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                "content_block_stop" => {
-                    let _ = delta_tx.send(StreamDelta::BlockEnd);
-                }
-                "message_delta" => {
-                    if let Some(u) = ev.get("usage") {
-                        if let Some(o) = u.get("output_tokens").and_then(|v| v.as_u64()) {
-                            out_tok = o;
-                        }
-                    }
-                }
-                "error" => {
-                    return Err(classify_http_error(400, ev.to_string()));
-                }
-                _ => {}
-            }
+            acc.feed_event(&ev, delta_tx)?;
         }
     }
 
-    let mut content_arr = Vec::new();
-    let mut tool_calls = Vec::new();
-    for blk in blocks.into_values() {
-        match blk.kind.as_str() {
-            "thinking" => {
-                content_arr.push(json!({
-                    "type": "thinking",
-                    "thinking": blk.thinking,
-                    "signature": blk.signature,
-                }));
-            }
-            "tool_use" => {
-                let args_str = if blk.input_json.trim().is_empty() {
-                    "{}".to_string()
-                } else {
-                    blk.input_json
-                };
-                let parsed_input: Value =
-                    serde_json::from_str(&args_str).unwrap_or_else(|_| json!({}));
-                content_arr.push(json!({
-                    "type": "tool_use",
-                    "id": blk.id,
-                    "name": blk.name,
-                    "input": parsed_input,
-                }));
-                tool_calls.push(ToolCallRequest {
-                    call_id: blk.id,
-                    name: blk.name,
-                    arguments: args_str,
-                });
-            }
-            _ => {
-                if !blk.text.is_empty() {
-                    content_arr.push(json!({
-                        "type": "text",
-                        "text": blk.text,
-                    }));
-                }
-            }
-        }
-    }
+    Ok(acc.finish())
+}
 
-    let usage = TokenUsage {
-        input_tokens: raw_in + cache_read + cache_create,
-        cached_tokens: cache_read,
-        cache_write_tokens: cache_create,
-        output_tokens: out_tok,
-        direct_cost_usd: None,
+#[allow(clippy::too_many_arguments)]
+async fn call_anthropic_messages(
+    client: &reqwest::Client,
+    cfg: &SessionConfig,
+    cred: &ResolvedCredential,
+    system_prompt: &str,
+    wire_items: &[Value],
+    tool_spec: &Value,
+    delta_tx: &mpsc::UnboundedSender<StreamDelta>,
+    cancel: &CancellationToken,
+) -> std::result::Result<ProviderTurnOutput, ProviderError> {
+    let base = cfg.api_base.trim_end_matches('/');
+    let url = if base.ends_with("/v1") {
+        format!("{base}/messages")
+    } else {
+        format!("{base}/v1/messages")
+    };
+    let payload = build_anthropic_payload(cfg, system_prompt, wire_items, tool_spec);
+
+    let resp = tokio::select! {
+        r = client
+            .post(&url)
+            .header("Content-Type", "application/json")
+            .header("x-api-key", &cred.token)
+            .header("anthropic-version", "2023-06-01")
+            .json(&payload)
+            .send() => r.map_err(|e| ProviderError::Transport(e.to_string()))?,
+        _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
     };
 
-    Ok(ProviderTurnOutput {
-        new_transcript_items: vec![json!({
-            "role": "assistant",
-            "content": content_arr
-        })],
-        assistant_text,
-        reasoning_text,
-        tool_calls,
-        usage,
-    })
+    let status = resp.status().as_u16();
+    if !resp.status().is_success() {
+        let body = resp.text().await.unwrap_or_default();
+        return Err(classify_http_error(status, body));
+    }
+
+    parse_anthropic_sse_response(resp, delta_tx, cancel).await
 }
 
 /// Anthropic requires consecutive `user` messages (such as multiple `tool_result`s + post-turn status line)
 /// to be merged into a single `role: "user"` message on the wire.
-fn merge_anthropic_messages(items: &[Value]) -> Vec<Value> {
+pub(crate) fn merge_anthropic_messages(items: &[Value]) -> Vec<Value> {
     let mut merged: Vec<Value> = Vec::new();
     for item in items {
         let role = item
@@ -959,14 +1396,14 @@ fn merge_anthropic_messages(items: &[Value]) -> Vec<Value> {
 }
 
 #[derive(Default)]
-struct SseLineParser {
+pub(crate) struct SseLineParser {
     buf: Vec<u8>,
     current_event: Option<String>,
     data_lines: Vec<String>,
 }
 
 impl SseLineParser {
-    fn feed(&mut self, chunk: &[u8]) -> Vec<(Option<String>, String)> {
+    pub(crate) fn feed(&mut self, chunk: &[u8]) -> Vec<(Option<String>, String)> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
         while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {

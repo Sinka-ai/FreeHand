@@ -1,24 +1,109 @@
 pub mod agent;
 pub mod auth;
 pub mod bash;
+pub mod calltrace;
+pub mod cloud_providers;
+pub mod compaction;
 pub mod config;
+pub mod export;
+pub mod hooks;
+pub mod mcp;
+pub mod oauth;
 pub mod prompt;
 pub mod providers;
 pub mod session;
 pub mod snapshots;
+pub mod stats_gc;
 pub mod transcript;
+pub mod ws_responses;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(test)]
 mod tests {
+    use crate::agent::{Agent, AgentEvent, UserTurnInput};
+    use crate::auth::AuthStore;
     use crate::bash::{execute_bash, parse_bash_args, truncate_middle};
+    use crate::calltrace::{inspect_trace, verify_trace, CallTrace};
+    use crate::cloud_providers::{
+        format_azure_claude_url, format_azure_openai_url, format_vertex_claude_url,
+        sign_aws_sigv4_headers, AwsSigV4Credentials,
+    };
+    use crate::config::SessionConfig;
+    use crate::export::{export_session_html, export_session_markdown};
+    use crate::mcp::{
+        call_mcp_tool_with_config, list_mcp_tools_with_config, McpServerConfig,
+    };
+    use crate::oauth::{
+        b64url_nopad, decode_jwt_claims, get_or_create_host_id, logout_chatgpt_oauth,
+        pkce_s256_challenge, start_chatgpt_oauth_flow, ChatGptOAuthOptions,
+    };
+    use crate::providers::TokenUsage;
+    use crate::session::{trash_session, CreateSessionOpts, SessionHandle};
     use crate::snapshots::SnapshotManager;
+    use crate::stats_gc::{
+        collect_usage_stats_from_roots, run_garbage_collection, sync_models_catalog_from_value,
+    };
     use crate::transcript::{TranscriptEditOutcome, TranscriptManager};
-    use serde_json::json;
+    use chrono::TimeZone;
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+    use std::collections::BTreeMap;
     use std::fs;
     use std::path::Path;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, OnceLock};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::{mpsc, Mutex as AsyncMutex};
+    use tokio_tungstenite::tungstenite::Message;
     use tokio_util::sync::CancellationToken;
+    use url::Url;
+
+    async fn read_full_http_request(sock: &mut tokio::net::TcpStream) -> String {
+        let mut buf = Vec::with_capacity(8192);
+        let mut chunk = [0u8; 8192];
+        let mut header_end = None;
+        let mut content_len = 0usize;
+
+        loop {
+            let Ok(Ok(n)) =
+                tokio::time::timeout(std::time::Duration::from_secs(3), sock.read(&mut chunk))
+                    .await
+            else {
+                break;
+            };
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let hend = pos + 4;
+                    header_end = Some(hend);
+                    let hdr_str = String::from_utf8_lossy(&buf[..hend]);
+                    for line in hdr_str.lines() {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.trim().eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(hend) = header_end {
+                if buf.len() >= hend + content_len {
+                    break;
+                }
+            }
+        }
+        String::from_utf8_lossy(&buf).to_string()
+    }
+
+    fn env_lock() -> &'static AsyncMutex<()> {
+        static LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| AsyncMutex::new(()))
+    }
 
     #[test]
     fn test_middle_truncation_exact() {
@@ -37,7 +122,6 @@ mod tests {
         fs::create_dir_all(&workdir).unwrap();
         fs::create_dir_all(&sessdir).unwrap();
 
-        // Detached job should NOT block execute_bash because stdout/stderr are file-backed, not pipes!
         let args = parse_bash_args(
             r#"{"command": "nohup sleep 5 >/dev/null 2>&1 & echo detached_ok", "timeout_s": 3}"#,
             10,
@@ -57,7 +141,11 @@ mod tests {
         .unwrap();
 
         assert!(outcome.ok);
-        assert!(outcome.duration_s < 2.0, "detached job blocked! took {}s", outcome.duration_s);
+        assert!(
+            outcome.duration_s < 2.0,
+            "detached job blocked! took {}s",
+            outcome.duration_s
+        );
         assert!(outcome.output_for_model.contains("detached_ok"));
         assert!(outcome.output_for_model.contains("[exit 0,"));
     }
@@ -70,11 +158,11 @@ mod tests {
         mgr.push_user_message("openai-responses", "stale big log", &[]);
         mgr.save(true).unwrap();
 
-        // Simulate current turn adding assistant tool call + output after saved_len
-        mgr.items.push(json!({"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{}"}));
+        mgr.items.push(
+            json!({"type": "function_call", "call_id": "c1", "name": "bash", "arguments": "{}"}),
+        );
         mgr.push_tool_result("openai-responses", "c1", "edited transcript");
 
-        // Model edits transcript.json on disk, pruning "stale big log"
         let edited_on_disk = json!({
             "items": [
                 {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "step 1 (compacted)"}]}
@@ -96,19 +184,19 @@ mod tests {
                 assert_eq!(before_items, 2);
                 assert_eq!(after_items, 1);
                 assert_eq!(tail_items, 2);
-                assert_eq!(mgr.items.len(), 3); // 1 edited + 2 preserved current-turn tail items
+                assert_eq!(mgr.items.len(), 3);
             }
             other => panic!("expected Adopted, got {other:?}"),
         }
 
-        // Now simulate API rejecting the edit -> rollback to last_good
         mgr.revert_to_last_good().unwrap();
         assert_eq!(mgr.items.len(), 2);
         assert!(!mgr.edited_pending);
     }
 
-    #[test]
-    fn test_shadow_git_snapshot_and_three_way_undo() {
+    #[tokio::test]
+    async fn test_shadow_git_snapshot_and_three_way_undo() {
+        let _guard = env_lock().lock().await;
         let tmp = tempfile::tempdir().unwrap();
         let home_dir = tmp.path().join("home");
         std::env::set_var("FREEHAND_HOME", &home_dir);
@@ -124,15 +212,12 @@ mod tests {
         let snaps = SnapshotManager::new(&work, &sess, "sess-1");
         snaps.checkpoint("edit line 1").unwrap();
 
-        // Agent edits line 1 and creates temp.txt
         fs::write(&file_a, "AGENT_LINE1\nline2\nline3\n").unwrap();
         fs::write(work.join("added.txt"), "new file").unwrap();
         snaps.finish_checkpoint().unwrap();
 
-        // User subsequently edits line 3 after turn finishes!
         fs::write(&file_a, "AGENT_LINE1\nline2\nUSER_LINE3\n").unwrap();
 
-        // Undo should revert AGENT_LINE1 -> line1, remove added.txt, AND preserve USER_LINE3!
         let undone = snaps.undo(false).unwrap();
         assert_eq!(undone.label, "edit line 1");
         assert!(!work.join("added.txt").exists());
@@ -141,25 +226,511 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_end_to_end_agent_react_loop_with_mock_sse_and_undo() {
-        use crate::agent::{Agent, UserTurnInput};
-        use crate::session::{CreateSessionOpts, SessionHandle};
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::Arc;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
-
+    async fn test_snapshots_rewind_preview_conflict_force_put_back_and_revert_files() {
+        let _guard = env_lock().lock().await;
         let tmp = tempfile::tempdir().unwrap();
-        let home_dir = tmp.path().join("fh_home");
+        std::env::set_var("FREEHAND_HOME", tmp.path().join("fh_home"));
+
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let file_a = work.join("a.txt");
+        let file_b = work.join("b.txt");
+        fs::write(&file_a, "orig_a1\norig_a2\norig_a3\n").unwrap();
+        fs::write(&file_b, "orig_b\n").unwrap();
+
+        let mut sess = SessionHandle::create(CreateSessionOpts {
+            cwd: Some(work.clone()),
+            interactive: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let snaps = SnapshotManager::new(&work, &sess.dir, &sess.id);
+
+        // Turn 0
+        let cp0 = snaps.checkpoint("turn 0 prompt").unwrap().unwrap();
+        sess.append_message_index(0, Some(cp0.commit.clone()), "turn 0 prompt")
+            .unwrap();
+        let mut tm = TranscriptManager::load_or_init(&sess.dir).unwrap();
+        tm.push_user_message("openai-responses", "turn 0 prompt", &[]);
+        tm.items.push(json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done 0"}]}));
+        tm.save(true).unwrap();
+
+        fs::write(&file_a, "AGENT_A1\norig_a2\norig_a3\n").unwrap();
+        fs::write(&file_b, "AGENT_B\n").unwrap();
+        snaps.finish_checkpoint().unwrap();
+
+        // Turn 1
+        let cp1 = snaps.checkpoint("turn 1 prompt").unwrap().unwrap();
+        sess.append_message_index(tm.items.len(), Some(cp1.commit.clone()), "turn 1 prompt")
+            .unwrap();
+        tm.push_user_message("openai-responses", "turn 1 prompt", &[]);
+        tm.save(true).unwrap();
+        fs::write(work.join("extra.txt"), "turn1_extra").unwrap();
+        snaps.finish_checkpoint().unwrap();
+
+        // Revert only extra.txt from latest turn while keeping checkpoint
+        let rev = snaps
+            .revert_specific_files(&["extra.txt".to_string()])
+            .unwrap();
+        assert_eq!(rev.files.len(), 1);
+        assert!(!work.join("extra.txt").exists());
+
+        // User edits line 1 of a.txt (conflicting with Turn 0!) and line 3 (non-conflicting)
+        fs::write(&file_a, "USER_CONFLICT_A1\norig_a2\n orig_a3\n").unwrap();
+
+        let preview = snaps.rewind_preview(0).unwrap();
+        let a_prev = preview.iter().find(|p| p.path == "a.txt").unwrap();
+        assert!(a_prev.conflict);
+
+        // Non-forced rewind_code_to must refuse due to conflict
+        assert!(snaps.rewind_code_to(&cp0.commit, false).is_err());
+        assert_eq!(
+            fs::read_to_string(&file_a).unwrap(),
+            "USER_CONFLICT_A1\norig_a2\n orig_a3\n"
+        );
+
+        // Forced rewind_code_to succeeds and stores overwritten backup for put_back()
+        let outcome = snaps.rewind_code_to(&cp0.commit, true).unwrap();
+        assert_eq!(outcome.overwritten_conflicts, vec!["a.txt".to_string()]);
+        assert_eq!(
+            fs::read_to_string(&file_a).unwrap(),
+            "orig_a1\norig_a2\norig_a3\n"
+        );
+        assert_eq!(fs::read_to_string(&file_b).unwrap(), "orig_b\n");
+
+        // put_back restores the user's overwritten version of a.txt!
+        let put_back_res = snaps.put_back().unwrap();
+        assert_eq!(put_back_res.files.len(), 1);
+        assert_eq!(
+            fs::read_to_string(&file_a).unwrap(),
+            "USER_CONFLICT_A1\norig_a2\n orig_a3\n"
+        );
+
+        // Rewind conversation back to turn 1 -> returns ("turn 1 prompt", 2)
+        let (prompt_txt, remaining) = sess.rewind_conversation(1).unwrap();
+        assert_eq!(prompt_txt, "turn 1 prompt");
+        assert_eq!(remaining, 2);
+        assert_eq!(sess.load_messages_index().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_oauth_pkce_s256_host_id_and_full_loopback_flow() {
+        // RFC 7636 Appendix B official test vector!
+        let rfc_verifier = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk";
+        assert_eq!(
+            pkce_s256_challenge(rfc_verifier),
+            "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+        );
+
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("FREEHAND_HOME", tmp.path().join("oauth_home"));
+
+        let hid1 = get_or_create_host_id().unwrap();
+        let hid2 = get_or_create_host_id().unwrap();
+        assert_eq!(hid1, hid2);
+        assert!(hid1.starts_with("urn:uuid:"));
+
+        // Mock OAuth OIDC server handling token exchange, discovery, and revocation
+        let auth_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let auth_port = auth_listener.local_addr().unwrap().port();
+        let issuer = format!("http://127.0.0.1:{auth_port}");
+        std::env::set_var("FREEHAND_AUTH_BASE", &issuer);
+
+        let revoked_count = Arc::new(AtomicUsize::new(0));
+        let rev_clone = Arc::clone(&revoked_count);
+        let issuer_clone = issuer.clone();
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = auth_listener.accept().await else {
+                    break;
+                };
+                let iss = issuer_clone.clone();
+                let rc = Arc::clone(&rev_clone);
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16_384];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let first = req.lines().next().unwrap_or("");
+                    let path = first.split_whitespace().nth(1).unwrap_or("/");
+
+                    let body_json = if path.contains("/.well-known/openid-configuration") {
+                        json!({
+                            "issuer": iss,
+                            "revocation_endpoint": format!("{iss}/oauth/revoke"),
+                        })
+                        .to_string()
+                    } else if path.contains("/oauth/token") {
+                        let header = b64url_nopad(br#"{"alg":"none","typ":"JWT"}"#);
+                        let exp = chrono::Utc::now().timestamp() + 3600;
+                        let claims = b64url_nopad(
+                            json!({
+                                "iss": iss,
+                                "sub": "user_sub_42",
+                                "aud": "issued_client_abc",
+                                "email": "dev@example.com",
+                                "exp": exp,
+                            })
+                            .to_string()
+                            .as_bytes(),
+                        );
+                        let id_token = format!("{header}.{claims}.sig");
+                        json!({
+                            "access_token": "at_secret_123",
+                            "refresh_token": "rt_secret_456",
+                            "id_token": id_token,
+                            "expires_in": 3600,
+                            "scope": "openid profile email offline_access chatgpt.tokens.use.direct"
+                        })
+                        .to_string()
+                    } else if path.contains("/oauth/revoke") {
+                        rc.fetch_add(1, Ordering::SeqCst);
+                        "{}".to_string()
+                    } else {
+                        "{}".to_string()
+                    };
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body_json.len(),
+                        body_json
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let handle = start_chatgpt_oauth_flow(ChatGptOAuthOptions {
+            port: 0,
+            new_account: true,
+            open_browser: false,
+            timeout_s: 15,
+        })
+        .await
+        .unwrap();
+
+        let parsed_auth = Url::parse(&handle.auth_url).unwrap();
+        let auth_q: BTreeMap<String, String> = parsed_auth.query_pairs().into_owned().collect();
+        assert_eq!(
+            auth_q.get("code_challenge_method").map(|s| s.as_str()),
+            Some("S256")
+        );
+
+        // Simulate browser redirect hitting loopback callback
+        let cb_url = format!(
+            "{}?code=test_auth_code&state={}&client_id=issued_client_abc",
+            handle.redirect_uri, handle.state
+        );
+        let cb_resp = reqwest::get(&cb_url).await.unwrap();
+        assert_eq!(cb_resp.status().as_u16(), 200);
+
+        let login_out = handle.wait().await.unwrap();
+        assert!(login_out.first_sign_in);
+        assert_eq!(login_out.account.subject, "user_sub_42");
+        assert_eq!(login_out.account.email.as_deref(), Some("dev@example.com"));
+        assert!(login_out.account.plan_usage);
+
+        let claims = decode_jwt_claims(login_out.account.id_token.as_deref().unwrap()).unwrap();
+        assert_eq!(claims["sub"], "user_sub_42");
+
+        let saved_store = AuthStore::load();
+        assert_eq!(saved_store.active.as_deref(), Some("user_sub_42"));
+
+        let revoked = logout_chatgpt_oauth(false).await.unwrap();
+        assert!(revoked);
+        assert_eq!(revoked_count.load(Ordering::SeqCst), 1);
+        std::env::remove_var("FREEHAND_AUTH_BASE");
+    }
+
+    #[test]
+    fn test_cloud_providers_aws_sigv4_and_azure_vertex_urls() {
+        let creds = AwsSigV4Credentials {
+            access_key_id: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_access_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            session_token: Some("AQoDYXdzEJr...".into()),
+        };
+        let fixed_time = chrono::Utc.with_ymd_and_hms(2026, 5, 1, 12, 0, 0).unwrap();
+        let headers = sign_aws_sigv4_headers(
+            "POST",
+            "https://bedrock-runtime.us-east-1.amazonaws.com/model/anthropic.claude-opus-5-5-v1:0/invoke-with-response-stream",
+            "us-east-1",
+            "bedrock",
+            &creds,
+            "application/json",
+            br#"{"max_tokens":1024}"#,
+            fixed_time,
+        )
+        .unwrap();
+
+        let auth = headers.get("Authorization").unwrap();
+        assert!(auth.starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20260501/us-east-1/bedrock/aws4_request"
+        ));
+        assert!(auth.contains(
+            "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token"
+        ));
+        assert_eq!(headers.get("x-amz-date").unwrap(), "20260501T120000Z");
+
+        // Azure classic deployment URL vs v1 URL
+        let mut az_cfg = SessionConfig {
+            provider: "azure".into(),
+            model: "my-gpt6-deploy".into(),
+            api_base: "https://{resource}.openai.azure.com".into(),
+            ..Default::default()
+        };
+        az_cfg.extra.insert("resource".into(), json!("contoso"));
+        az_cfg
+            .extra
+            .insert("api_version".into(), json!("2025-04-01-preview"));
+        assert_eq!(
+            format_azure_openai_url(&az_cfg, false),
+            "https://contoso.openai.azure.com/openai/deployments/my-gpt6-deploy/responses?api-version=2025-04-01-preview"
+        );
+
+        let mut az_claude = SessionConfig {
+            provider: "azure-claude".into(),
+            model: "claude-opus-5-5".into(),
+            api_base: "https://{resource}.services.ai.azure.com/anthropic".into(),
+            ..Default::default()
+        };
+        az_claude.extra.insert("resource".into(), json!("foundry1"));
+        assert_eq!(
+            format_azure_claude_url(&az_claude),
+            "https://foundry1.services.ai.azure.com/anthropic/v1/messages"
+        );
+
+        let mut vx_claude = SessionConfig {
+            provider: "vertex-claude".into(),
+            model: "claude-opus-5-5".into(),
+            api_base:
+                "https://aiplatform.googleapis.com/v1/projects/{project}/locations/{location}"
+                    .into(),
+            ..Default::default()
+        };
+        vx_claude.extra.insert("project".into(), json!("demo-proj"));
+        vx_claude
+            .extra
+            .insert("location".into(), json!("us-east5"));
+        assert_eq!(
+            format_vertex_claude_url(&vx_claude),
+            "https://aiplatform.googleapis.com/v1/projects/demo-proj/locations/us-east5/publishers/anthropic/models/claude-opus-5-5:streamRawPredict"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_ws_responses_live_steer_and_https_fallback() {
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("FREEHAND_HOME", tmp.path().join("ws_home"));
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+
+        // 1. Live WebSocket server accepting `response.create` + mid-turn `response.steer`
+        let ws_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ws_port = ws_listener.local_addr().unwrap().port();
+
+        tokio::spawn(async move {
+            let (sock, _) = ws_listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(sock).await.unwrap();
+
+            // Read `response.create`
+            let first = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let create_ev: Value = serde_json::from_str(&first).unwrap();
+            assert_eq!(create_ev["type"], "response.create");
+
+            ws.send(Message::Text(
+                json!({"type": "response.created", "response": {"id": "resp_1"}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            // Expect `response.steer`
+            let second = ws.next().await.unwrap().unwrap().into_text().unwrap();
+            let steer_ev: Value = serde_json::from_str(&second).unwrap();
+            assert_eq!(steer_ev["type"], "response.steer");
+            assert_eq!(steer_ev["previous_response_id"], "resp_1");
+            assert_eq!(steer_ev["input"], "also add exclamation");
+
+            ws.send(Message::Text(
+                json!({"type": "response.steer.accepted"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({"type": "response.completed", "response": {"output": [], "usage": {"input_tokens": 10, "output_tokens": 5}}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+
+            // Chained continuation response incorporating steered user message
+            ws.send(Message::Text(
+                json!({"type": "response.created", "response": {"id": "resp_2"}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({"type": "response.output_text.delta", "delta": "Steered reply!"})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({"type": "response.output_item.done", "output_index": 0, "item": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Steered reply!"}]}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+            ws.send(Message::Text(
+                json!({"type": "response.completed", "response": {"usage": {"input_tokens": 15, "output_tokens": 6}}})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        });
+
+        let mut sess = SessionHandle::create(CreateSessionOpts {
+            cwd: Some(work.clone()),
+            provider: Some("openai-responses".into()),
+            model: Some("gpt-6.1-sol".into()),
+            api_base: Some(format!("ws://127.0.0.1:{ws_port}/v1")),
+            ..Default::default()
+        })
+        .unwrap();
+        sess.config
+            .extra
+            .insert("mid_turn_steering".into(), json!(true));
+        sess.save_config().unwrap();
+
+        let mut agent = Agent::new(sess).unwrap();
+        let steer_tx = agent.attach_steer_channel();
+        steer_tx.send("also add exclamation".into()).unwrap();
+
+        let res = agent
+            .run_turn(
+                Some(UserTurnInput {
+                    text: "say hi".into(),
+                    image_data_urls: vec![],
+                }),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.final_reply, "Steered reply!");
+        assert_eq!(agent.session.meta.input_tokens, 25);
+
+        // 2. Server that refuses WebSocket upgrade (HTTP 200 SSE directly) -> emits TransportFallback & succeeds via HTTP SSE!
+        let http_only_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_port = http_only_listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = http_only_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16_384];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.to_lowercase().contains("upgrade: websocket") {
+                        let deny = "HTTP/1.1 426 Upgrade Refused\r\nContent-Length: 7\r\nConnection: close\r\n\r\nno_ws!!";
+                        let _ = sock.write_all(deny.as_bytes()).await;
+                    } else {
+                        let sse = concat!(
+                            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Fallback HTTP worked\"}\n\n",
+                            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":12,\"output_tokens\":4}}}\n\n"
+                        );
+                        let ok = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            sse.len(),
+                            sse
+                        );
+                        let _ = sock.write_all(ok.as_bytes()).await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let mut sess2 = SessionHandle::create(CreateSessionOpts {
+            cwd: Some(work),
+            provider: Some("openai-responses".into()),
+            model: Some("gpt-6.1-sol".into()),
+            api_base: Some(format!("http://127.0.0.1:{http_port}/v1")),
+            ..Default::default()
+        })
+        .unwrap();
+        sess2
+            .config
+            .extra
+            .insert("mid_turn_steering".into(), json!(true));
+        sess2.save_config().unwrap();
+
+        let mut agent2 = Agent::new(sess2).unwrap();
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
+        let res2 = agent2
+            .run_turn(
+                Some(UserTurnInput {
+                    text: "test fallback".into(),
+                    image_data_urls: vec![],
+                }),
+                Some(ev_tx),
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res2.final_reply, "Fallback HTTP worked");
+
+        let mut saw_fallback = false;
+        while let Ok(ev) = ev_rx.try_recv() {
+            if matches!(ev, AgentEvent::TransportFallback { .. }) {
+                saw_fallback = true;
+            }
+        }
+        assert!(saw_fallback, "expected AgentEvent::TransportFallback");
+    }
+
+    #[tokio::test]
+    async fn test_hooks_pre_bash_veto_and_calltrace_verify_and_compaction_and_export() {
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let home_dir = tmp.path().join("fh_home_full");
         std::env::set_var("FREEHAND_HOME", &home_dir);
         let work_dir = tmp.path().join("repo");
         fs::create_dir_all(&work_dir).unwrap();
 
-        // Spin up minimal mock OpenAI Responses SSE HTTP server on 127.0.0.1:0
+        // Write a tiny valid 1x1 PNG file to attach to the session for HTML export verification
+        let png_bytes: &[u8] = &[
+            0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H',
+            b'D', b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, b'I', b'D', b'A', b'T', 0x78,
+            0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+            0x00, 0x00, 0x00, b'I', b'E', b'N', b'D', 0xae, 0x42, 0x60, 0x82,
+        ];
+
+        // Mock SSE server:
+        // Call 0: tries dangerous `rm -rf` -> vetoed by pre_bash hook!
+        // Call 1: sees hook veto message -> runs safe `echo safe_ok > safe.txt`
+        // Call 2: replies cleanly
+        // Call 3: responds to explicit `compact_now` summarization call!
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         let call_counter = Arc::new(AtomicUsize::new(0));
         let counter_clone = Arc::clone(&call_counter);
+        let saw_hook_veto_in_wire = Arc::new(AtomicUsize::new(0));
+        let saw_veto_clone = Arc::clone(&saw_hook_veto_in_wire);
 
         tokio::spawn(async move {
             loop {
@@ -167,23 +738,32 @@ mod tests {
                     break;
                 };
                 let n = counter_clone.fetch_add(1, Ordering::SeqCst);
+                let veto_flag = Arc::clone(&saw_veto_clone);
                 tokio::spawn(async move {
-                    let mut buf = vec![0u8; 32_768];
-                    let _ = sock.read(&mut buf).await;
+                    let req_str = read_full_http_request(&mut sock).await;
+                    if req_str.contains("Forbidden rm command by policy") {
+                        veto_flag.store(1, Ordering::SeqCst);
+                    }
 
-                    let sse_body = if n == 0 {
-                        // Turn 1: model calls `bash` to create `rust_works.txt`
-                        concat!(
-                            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"printf 'rewritten_in_rust' > rust_works.txt\\\"}\"}}\n\n",
-                            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":350,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":40}}}\n\n"
-                        )
-                    } else {
-                        // Turn 2: model sees bash output + meter status line and replies without tool call
-                        concat!(
-                            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Created rust_works.txt successfully!\"}\n\n",
-                            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Created rust_works.txt successfully!\"}]}}\n\n",
-                            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":420,\"input_tokens_details\":{\"cached_tokens\":300},\"output_tokens\":12}}}\n\n"
-                        )
+                    let sse_body = match n {
+                        0 => concat!(
+                            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"delta\":\"Checking files...\"}\n\n",
+                            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c_bad\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"rm -rf forbidden_target\\\"}\"}}\n\n",
+                            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":200,\"output_tokens\":25}}}\n\n"
+                        ),
+                        1 => concat!(
+                            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c_good\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"printf 'safe_ok' > safe.txt\\\"}\"}}\n\n",
+                            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":260,\"output_tokens\":22}}}\n\n"
+                        ),
+                        2 => concat!(
+                            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Completed **safely**!\"}\n\n",
+                            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":\"Completed **safely**!\"}]}}\n\n",
+                            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":310,\"output_tokens\":14}}}\n\n"
+                        ),
+                        _ => concat!(
+                            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"## Goal\\nCreate safe.txt while respecting policy hooks.\"}\n\n",
+                            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":120,\"output_tokens\":18}}}\n\n"
+                        ),
                     };
 
                     let resp = format!(
@@ -197,7 +777,8 @@ mod tests {
             }
         });
 
-        let session = SessionHandle::create(CreateSessionOpts {
+        let hook_marker = work_dir.join("turn_ended.json");
+        let mut session = SessionHandle::create(CreateSessionOpts {
             cwd: Some(work_dir.clone()),
             interactive: false,
             provider: Some("openai-responses".into()),
@@ -207,11 +788,311 @@ mod tests {
         })
         .unwrap();
 
+        // Save PNG image into session images/ dir for HTML export test
+        fs::create_dir_all(session.dir.join("images")).unwrap();
+        fs::write(session.dir.join("images").join("0001.png"), png_bytes).unwrap();
+
+        // Configure pre_bash veto hook + turn_end audit hook
+        let pre_hook_cmd = r#"python3 -c 'import sys,json; d=json.load(sys.stdin); sys.exit("Forbidden rm command by policy") if "rm -rf" in d.get("command","") else sys.exit(0)'"#;
+        let end_hook_cmd = format!(
+            "cat > '{}'",
+            hook_marker.to_string_lossy().replace('\'', "'\\''")
+        );
+        session.config.extra.insert(
+            "hooks".into(),
+            json!({
+                "pre_bash": [{ "command": pre_hook_cmd, "timeout_s": 10 }],
+                "turn_end": [end_hook_cmd],
+            }),
+        );
+        session.save_config().unwrap();
+
+        let session_id = session.id.clone();
         let mut agent = Agent::new(session).unwrap();
+        let b64_img = format!(
+            "data:image/png;base64,{}",
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png_bytes)
+        );
         let res = agent
             .run_turn(
                 Some(UserTurnInput {
-                    text: "Create rust_works.txt".into(),
+                    text: "Run task safely".into(),
+                    image_data_urls: vec![b64_img],
+                }),
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(res.status, "replied");
+        assert_eq!(res.turns_used, 3);
+        assert_eq!(saw_hook_veto_in_wire.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fs::read_to_string(work_dir.join("safe.txt")).unwrap(),
+            "safe_ok"
+        );
+        assert!(hook_marker.is_file(), "turn_end hook did not write payload!");
+
+        // Explicit compaction test (`compact_now`)
+        let (comp_tx, mut comp_rx) = mpsc::unbounded_channel();
+        let comp_out = agent
+            .compact_now(Some(comp_tx), CancellationToken::new())
+            .await
+            .unwrap()
+            .expect("expected compaction outcome");
+        assert!(comp_out.archive_path.is_file());
+        assert!(comp_out
+            .archive_path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .starts_with("compaction-0003-"));
+
+        let mut saw_comp_start = false;
+        let mut saw_comp_done = false;
+        while let Ok(ev) = comp_rx.try_recv() {
+            match ev {
+                AgentEvent::CompactionStart => saw_comp_start = true,
+                AgentEvent::Compaction { .. } => saw_comp_done = true,
+                _ => {}
+            }
+        }
+        assert!(saw_comp_start && saw_comp_done);
+
+        // Verify CallTrace reconstruction & SHA-256 verification!
+        let verify_rep = verify_trace(&session_id).unwrap();
+        assert!(verify_rep.all_valid);
+        assert_eq!(verify_rep.total_requests, 4); // 3 turn calls + 1 compaction summary call
+
+        let inspect_rep = inspect_trace(&session_id, Some(2)).unwrap();
+        assert_eq!(inspect_rep.selected_hash_valid, Some(true));
+        assert!(inspect_rep.selected_request_body.is_some());
+        assert_eq!(inspect_rep.edits.len(), 1); // Compaction edit recorded in trace!
+
+        // Verify HTML & Markdown export (dark/light CSS, thinking & bash cards, base64 image)
+        let html = export_session_html(&agent.session);
+        assert!(html.contains("<!doctype html>"));
+        assert!(html.contains("prefers-color-scheme: dark"));
+        assert!(html.contains("details class=\"tool thinking\""));
+        assert!(html.contains("details class=\"tool bad\""));
+        assert!(html.contains("data:image/png;base64,"));
+        assert!(html.contains("<strong>safely</strong>"));
+
+        let md = export_session_markdown(&agent.session);
+        assert!(md.contains("## You"));
+        assert!(md.contains("printf 'safe_ok' > safe.txt"));
+        assert!(md.contains("Compacted context"));
+    }
+
+    #[tokio::test]
+    async fn test_mcp_stdio_and_streamable_http_clients() {
+        // 1. Mock stdio MCP server implemented via inline python3 script
+        let py_mcp = r#"
+import sys, json
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    m = msg.get("method")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"protocolVersion":"2025-06-18","capabilities":{"tools":{}},"serverInfo":{"name":"mock","version":"1.0"}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "tools/list":
+        # Send a server-to-client ping first to verify client answers pings mid-request!
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":99,"method":"ping"}) + "\n")
+        sys.stdout.flush()
+        pong = json.loads(sys.stdin.readline())
+        assert pong.get("id") == 99
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"tools":[{"name":"echo_upper","description":"Uppercases text","inputSchema":{"type":"object","properties":{"text":{"type":"string"}}}}]}}) + "\n")
+        sys.stdout.flush()
+    elif m == "tools/call":
+        txt = msg["params"]["arguments"].get("text", "")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":msg["id"],"result":{"content":[{"type":"text","text":txt.upper()}]}}) + "\n")
+        sys.stdout.flush()
+"#;
+        let stdio_spec = McpServerConfig {
+            command: Some("python3".into()),
+            args: vec!["-u".into(), "-c".into(), py_mcp.into()],
+            ..Default::default()
+        };
+
+        let tools = list_mcp_tools_with_config("mock-stdio", &stdio_spec, 10)
+            .await
+            .unwrap();
+        assert_eq!(tools.len(), 1);
+        assert_eq!(tools[0].name, "echo_upper");
+
+        let call_res = call_mcp_tool_with_config(
+            "mock-stdio",
+            &stdio_spec,
+            "echo_upper",
+            json!({ "text": "freehand rust" }),
+            10,
+        )
+        .await
+        .unwrap();
+        assert_eq!(call_res.text, "FREEHAND RUST");
+        assert!(!call_res.is_error);
+
+        // 2. Mock Streamable-HTTP (`text/event-stream`) MCP server
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 16_384];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let raw = String::from_utf8_lossy(&buf[..n]);
+                    let body_part = raw.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                    let msg: Value = serde_json::from_str(body_part).unwrap_or_else(|_| json!({}));
+                    let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                    let id = msg.get("id").cloned().unwrap_or(Value::Null);
+
+                    if method == "notifications/initialized" {
+                        let resp = "HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let result_payload = if method == "initialize" {
+                            json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":"2025-06-18","capabilities":{}}})
+                        } else {
+                            json!({"jsonrpc":"2.0","id":id,"result":{"content":[{"type":"text","text":"sse_mcp_ok"}]}})
+                        };
+                        let sse = format!("data: {result_payload}\n\n");
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nMcp-Session-Id: mcp-sess-77\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            sse.len(),
+                            sse
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let http_spec = McpServerConfig {
+            url: Some(format!("http://127.0.0.1:{port}/mcp")),
+            ..Default::default()
+        };
+        let http_call =
+            call_mcp_tool_with_config("mock-http", &http_spec, "ping_tool", json!({}), 10)
+                .await
+                .unwrap();
+        assert_eq!(http_call.text, "sse_mcp_ok");
+    }
+
+    #[tokio::test]
+    async fn test_copilot_token_exchange_headers_and_overflow_auto_compaction() {
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("FREEHAND_HOME", tmp.path().join("fh_copilot_home"));
+        let work = tmp.path().join("work");
+        fs::create_dir_all(&work).unwrap();
+
+        // Mock server acting as BOTH GitHub token exchange (`FREEHAND_GITHUB_API_BASE`) and Copilot `/chat/completions`,
+        // AND testing automatic context-overflow (HTTP 413) fallback compaction!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::env::set_var("FREEHAND_GITHUB_API_BASE", format!("http://127.0.0.1:{port}"));
+        std::env::set_var("COPILOT_GITHUB_TOKEN", "gho_mock_github_oauth_tok");
+
+        let chat_calls = Arc::new(AtomicUsize::new(0));
+        let chat_calls_clone = Arc::clone(&chat_calls);
+        let saw_copilot_headers = Arc::new(AtomicUsize::new(0));
+        let headers_clone = Arc::clone(&saw_copilot_headers);
+
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let cc = Arc::clone(&chat_calls_clone);
+                let hc = Arc::clone(&headers_clone);
+                tokio::spawn(async move {
+                    let req = read_full_http_request(&mut sock).await;
+                    let first = req.lines().next().unwrap_or("");
+                    if first.contains("/copilot_internal/v2/token") {
+                        let exp = chrono::Utc::now().timestamp() + 1800;
+                        let body = json!({
+                            "token": "tid=short_lived_copilot_bearer;exp=9999999999",
+                            "expires_at": exp,
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                    } else {
+                        let lower = req.to_lowercase();
+                        if lower.contains("copilot-integration-id: vscode-chat")
+                            && lower.contains("editor-version: vscode/1.99.0")
+                            && req.contains("Bearer tid=short_lived_copilot_bearer")
+                        {
+                            hc.store(1, Ordering::SeqCst);
+                        }
+                        let n = cc.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            // First attempt triggers HTTP 413 context_length_exceeded -> auto-compaction fallback!
+                            let err = r#"{"error":{"code":"context_length_exceeded","message":"maximum context length exceeded"}}"#;
+                            let resp = format!(
+                                "HTTP/1.1 413 Payload Too Large\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                err.len(),
+                                err
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else if n == 1 {
+                            // Summarization call during auto-compaction
+                            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"## Goal\\nCompacted history.\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":50,\"completion_tokens\":10}}\n\ndata: [DONE]\n\n";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                sse.len(),
+                                sse
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        } else {
+                            // Retried turn after compaction succeeds!
+                            let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"Copilot recovered after overflow!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":8}}\n\ndata: [DONE]\n\n";
+                            let resp = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                sse.len(),
+                                sse
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                    }
+                    let _ = sock.shutdown().await;
+                });
+            }
+        });
+
+        let sess = SessionHandle::create(CreateSessionOpts {
+            cwd: Some(work),
+            provider: Some("copilot".into()),
+            model: Some("gpt-4.1".into()),
+            api_base: Some(format!("http://127.0.0.1:{port}")),
+            ..Default::default()
+        })
+        .unwrap();
+
+        let mut agent = Agent::new(sess).unwrap();
+        // Seed prior history so compaction has turns to summarize
+        agent
+            .transcript
+            .push_user_message("copilot", "older turn 1", &[]);
+        agent
+            .transcript
+            .items
+            .push(json!({"role": "assistant", "content": "older reply 1"}));
+        agent.transcript.save(true).unwrap();
+
+        let res = agent
+            .run_turn(
+                Some(UserTurnInput {
+                    text: "latest question".into(),
                     image_data_urls: vec![],
                 }),
                 None,
@@ -221,16 +1102,115 @@ mod tests {
             .unwrap();
 
         assert_eq!(res.status, "replied");
-        assert_eq!(res.turns_used, 2);
-        assert_eq!(res.final_reply, "Created rust_works.txt successfully!");
-        assert_eq!(
-            fs::read_to_string(work_dir.join("rust_works.txt")).unwrap(),
-            "rewritten_in_rust"
-        );
-        assert_eq!(agent.session.meta.commands_run, 1);
+        assert_eq!(res.final_reply, "Copilot recovered after overflow!");
+        assert_eq!(saw_copilot_headers.load(Ordering::SeqCst), 1);
 
-        // And `/undo` reverts the agent's file creation cleanly!
-        agent.snapshots.undo(false).unwrap();
-        assert!(!work_dir.join("rust_works.txt").exists());
+        std::env::remove_var("FREEHAND_GITHUB_API_BASE");
+        std::env::remove_var("COPILOT_GITHUB_TOKEN");
+    }
+
+    #[tokio::test]
+    async fn test_stats_gc_and_models_catalog_sync() {
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let fh_home = tmp.path().join("fh_stats_home");
+        std::env::set_var("FREEHAND_HOME", &fh_home);
+
+        // 1. Catalog sync into ~/.freehand/models.json
+        let sample_catalog = json!({
+            "openai": {
+                "api": "https://api.openai.com/v1",
+                "models": {
+                    "gpt-6.5-nova": {
+                        "name": "GPT-6.5 Nova",
+                        "limit": { "context": 512000, "output": 64000 },
+                        "modalities": { "input": ["text", "image"] },
+                        "reasoning": true,
+                        "reasoning_options": [{ "type": "effort", "values": ["low", "medium", "high", "xhigh"] }],
+                        "cost": { "input": 2.0, "cache_read": 0.2, "output": 10.0 }
+                    }
+                }
+            }
+        });
+        let count = sync_models_catalog_from_value(&sample_catalog).unwrap();
+        assert_eq!(count, 1);
+        let md = crate::config::lookup_model_metadata("gpt-6.5-nova");
+        assert_eq!(md.context_window, Some(512_000));
+        assert!(md.efforts.contains(&"xhigh".to_string()));
+
+        // 2. Cross-tool usage stats (Freehand + Codex + Claude Code)
+        let work = tmp.path().join("w");
+        fs::create_dir_all(&work).unwrap();
+        let mut sess = SessionHandle::create(CreateSessionOpts {
+            cwd: Some(work),
+            model: Some("gpt-6.5-nova".into()),
+            ..Default::default()
+        })
+        .unwrap();
+        sess.meta.turn = 2;
+        sess.meta.input_tokens = 100_000;
+        sess.meta.cached_tokens = 50_000;
+        sess.meta.output_tokens = 10_000;
+        sess.meta.cost_usd = 0.21;
+        sess.save_meta().unwrap();
+
+        let codex_dir = tmp.path().join("codex_sessions").join("2026");
+        fs::create_dir_all(&codex_dir).unwrap();
+        fs::write(
+            codex_dir.join("rollout-1.jsonl"),
+            concat!(
+                "{\"type\":\"turn_context\",\"payload\":{\"model\":\"gpt-6.1-sol\"}}\n",
+                "{\"type\":\"event_msg\",\"payload\":{\"type\":\"token_count\",\"info\":{\"total_token_usage\":{\"input_tokens\":40000,\"cached_input_tokens\":10000,\"output_tokens\":5000}}}}\n"
+            ),
+        )
+        .unwrap();
+
+        let claude_dir = tmp.path().join("claude_projects").join("proj1");
+        fs::create_dir_all(&claude_dir).unwrap();
+        fs::write(
+            claude_dir.join("chat1.jsonl"),
+            "{\"type\":\"assistant\",\"requestId\":\"r1\",\"message\":{\"id\":\"m1\",\"model\":\"claude-opus-5-5\",\"usage\":{\"input_tokens\":20000,\"cache_read_input_tokens\":5000,\"cache_creation_input_tokens\":1000,\"output_tokens\":3000}}}\n",
+        )
+        .unwrap();
+
+        let stats = collect_usage_stats_from_roots(
+            30,
+            true,
+            &fh_home.join("sessions"),
+            &tmp.path().join("codex_sessions"),
+            &tmp.path().join("claude_projects"),
+        );
+        assert_eq!(stats.rows.len(), 3);
+        assert_eq!(stats.total_sessions, 3);
+        assert_eq!(stats.total_input_tokens, 166_000);
+
+        // 3. Garbage collection: orphan trace + old trashed session
+        let mut orphan_trace =
+            CallTrace::open_at(&fh_home.join("trace").join("deleted-session-99")).unwrap();
+        orphan_trace
+            .record_request(&json!({"model":"x","input":[]}), "input", 1)
+            .unwrap();
+        orphan_trace
+            .record_response_ok(1, 0.1, &[], &TokenUsage::default())
+            .unwrap();
+
+        let s2 = SessionHandle::create(CreateSessionOpts {
+            no_project: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let s2_id = s2.id.clone();
+        trash_session(&s2_id).unwrap();
+        // Backdate `.trashed-at` so 7-day GC prunes it
+        fs::write(
+            fh_home.join("trash").join(&s2_id).join(".trashed-at"),
+            "1000000000.0",
+        )
+        .unwrap();
+
+        let gc_rep = run_garbage_collection(7, false);
+        assert!(gc_rep.freed_bytes > 0);
+        assert!(!fh_home.join("trace").join("deleted-session-99").exists());
+        assert!(!fh_home.join("trash").join(&s2_id).exists());
     }
 }

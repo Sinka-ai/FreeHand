@@ -123,6 +123,126 @@
       "description": "Permission identifier",
       "oneOf": [
         {
+          "description": "Enables the desktop_notify command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-desktop-notify",
+          "markdownDescription": "Enables the desktop_notify command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the desktop_pick_files command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-desktop-pick-files",
+          "markdownDescription": "Enables the desktop_pick_files command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the desktop_restart_service command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-desktop-restart-service",
+          "markdownDescription": "Enables the desktop_restart_service command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the desktop_set_shortcuts command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-desktop-set-shortcuts",
+          "markdownDescription": "Enables the desktop_set_shortcuts command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the desktop_stat_paths command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-desktop-stat-paths",
+          "markdownDescription": "Enables the desktop_stat_paths command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the desktop_thumbnail_for command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-desktop-thumbnail-for",
+          "markdownDescription": "Enables the desktop_thumbnail_for command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the notice_open command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-notice-open",
+          "markdownDescription": "Enables the notice_open command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the notice_pointer command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-notice-pointer",
+          "markdownDescription": "Enables the notice_pointer command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the notice_ready command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-notice-ready",
+          "markdownDescription": "Enables the notice_ready command without any pre-configured scope."
+        },
+        {
+          "description": "Enables the notice_resize command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-notice-resize",
+          "markdownDescription": "Enables the notice_resize command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the desktop_notify command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-desktop-notify",
+          "markdownDescription": "Denies the desktop_notify command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the desktop_pick_files command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-desktop-pick-files",
+          "markdownDescription": "Denies the desktop_pick_files command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the desktop_restart_service command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-desktop-restart-service",
+          "markdownDescription": "Denies the desktop_restart_service command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the desktop_set_shortcuts command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-desktop-set-shortcuts",
+          "markdownDescription": "Denies the desktop_set_shortcuts command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the desktop_stat_paths command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-desktop-stat-paths",
+          "markdownDescription": "Denies the desktop_stat_paths command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the desktop_thumbnail_for command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-desktop-thumbnail-for",
+          "markdownDescription": "Denies the desktop_thumbnail_for command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the notice_open command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-notice-open",
+          "markdownDescription": "Denies the notice_open command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the notice_pointer command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-notice-pointer",
+          "markdownDescription": "Denies the notice_pointer command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the notice_ready command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-notice-ready",
+          "markdownDescription": "Denies the notice_ready command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the notice_resize command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-notice-resize",
+          "markdownDescription": "Denies the notice_resize command without any pre-configured scope."
+        },
+        {
           "description": "Default core plugins set.\n#### This default permission set includes:\n\n- `core:path:default`\n- `core:event:default`\n- `core:window:default`\n- `core:webview:default`\n- `core:app:default`\n- `core:image:default`\n- `core:resources:default`\n- `core:menu:default`\n- `core:tray:default`",
           "type": "string",
           "const": "core:default",

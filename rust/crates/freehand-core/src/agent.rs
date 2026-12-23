@@ -1,8 +1,15 @@
 use crate::auth::resolve_credential;
 use crate::bash::{bash_tool_spec, execute_bash, parse_bash_args};
+use crate::calltrace::CallTrace;
+use crate::compaction::{
+    archive_pre_compaction_items, build_compacted_transcript_items, build_summary_prompt,
+    effective_compaction_threshold, estimate_compaction_tokens, is_context_overflow_error,
+    prepare_compaction, resolve_compaction_settings, CompactionOutcome, COMPACTION_SYSTEM_PROMPT,
+};
 use crate::config::{lookup_pricing, UserConfig};
+use crate::hooks::{run_post_bash_hooks, run_pre_bash_hooks, run_turn_end_hooks};
 use crate::prompt::{build_context_block, render_runtime_prompt};
-use crate::providers::{call_provider_with_retries, ProviderError, StreamDelta, TokenUsage};
+use crate::providers::{call_provider_with_options, ProviderError, StreamDelta, TokenUsage};
 use crate::session::SessionHandle;
 use crate::snapshots::{ChangedFileInfo, SnapshotManager};
 use crate::transcript::{TranscriptEditOutcome, TranscriptManager};
@@ -49,6 +56,14 @@ pub enum AgentEvent {
         tokens_after: Option<u64>,
         by_user: bool,
     },
+    CompactionStart,
+    Compaction {
+        note: String,
+    },
+    TransportFallback {
+        message: String,
+        detail: String,
+    },
     Changes {
         files: Vec<ChangedFileInfo>,
         commit: Option<String>,
@@ -88,6 +103,8 @@ pub struct Agent {
     pub session: SessionHandle,
     pub transcript: TranscriptManager,
     pub snapshots: SnapshotManager,
+    steer_rx: Option<mpsc::UnboundedReceiver<String>>,
+    ws_disabled: bool,
 }
 
 impl Agent {
@@ -99,13 +116,39 @@ impl Agent {
             session,
             transcript,
             snapshots,
+            steer_rx: None,
+            ws_disabled: false,
         })
     }
 
     pub fn reload_snapshots(&mut self) {
         let workdir = PathBuf::from(&self.session.config.workdir);
-        self.snapshots =
-            SnapshotManager::new(&workdir, &self.session.dir, &self.session.id);
+        self.snapshots = SnapshotManager::new(&workdir, &self.session.dir, &self.session.id);
+    }
+
+    /// Attaches a live mid-turn user steering channel (`response.steer` over WebSocket Responses).
+    pub fn attach_steer_channel(&mut self) -> mpsc::UnboundedSender<String> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.steer_rx = Some(rx);
+        tx
+    }
+
+    /// Explicitly compacts the conversation context now, archiving the full pre-compaction transcript
+    /// to `<session_dir>/log/outputs/compaction-<turn:04>-<hex>.json`, summarizing older items via the model,
+    /// keeping recent items intact, updating `transcript.json`, and emitting `CompactionStart` + `Compaction`.
+    pub async fn compact_now(
+        &mut self,
+        events_tx: Option<mpsc::UnboundedSender<AgentEvent>>,
+        cancel: CancellationToken,
+    ) -> Result<Option<CompactionOutcome>> {
+        let emit = |ev: AgentEvent| {
+            if let Some(tx) = &events_tx {
+                let _ = tx.send(ev);
+            }
+        };
+        let mut trace = CallTrace::open_for_session_dir(&self.session.dir).ok();
+        self.compact_internal(true, "manual", trace.as_mut(), &emit, cancel)
+            .await
     }
 
     /// Executes one full interactive or headless user turn (potentially many ReAct model+bash iterations)
@@ -123,8 +166,11 @@ impl Agent {
             }
         };
 
+        let mut trace = CallTrace::open_for_session_dir(&self.session.dir).ok();
+        let user_cfg = UserConfig::load();
+
         // 1. Check for external/user edits to transcript.json between turns
-        self.process_transcript_edit(true, &emit);
+        self.process_transcript_edit(true, trace.as_mut(), &emit);
 
         // 2. Take shadow-git pre-turn snapshot and push user message
         let mut checkpoint_commit = None;
@@ -143,7 +189,6 @@ impl Agent {
 
             let is_fresh = self.transcript.items.is_empty();
             let wire_user_text = if is_fresh {
-                let user_cfg = UserConfig::load();
                 let workdir = PathBuf::from(&self.session.config.workdir);
                 let trusted = user_cfg.is_project_trusted(&workdir).unwrap_or(true);
                 let ctx = build_context_block(&workdir, trusted, &user_cfg);
@@ -197,6 +242,7 @@ impl Agent {
 
         let mut step_turns = 0u64;
         let mut final_reply = String::new();
+        let mut overflow_compacted_this_step = false;
         let end_status: String;
 
         loop {
@@ -210,7 +256,33 @@ impl Agent {
             }
 
             // Detect any transcript.json edit right before model call
-            self.process_transcript_edit(false, &emit);
+            self.process_transcript_edit(false, trace.as_mut(), &emit);
+
+            // Automatic threshold compaction check before calling the model
+            {
+                let comp_settings = resolve_compaction_settings(&self.session.config);
+                let allow_edge = self.session.config.compaction.is_some();
+                if let Some(limit) =
+                    effective_compaction_threshold(&self.session.config, &comp_settings, allow_edge)
+                {
+                    let cur_tokens = self
+                        .session
+                        .meta
+                        .last_context_tokens
+                        .max(self.transcript.estimated_tokens());
+                    if cur_tokens > limit {
+                        let _ = self
+                            .compact_internal(
+                                false,
+                                "threshold",
+                                trace.as_mut(),
+                                &emit,
+                                cancel.clone(),
+                            )
+                            .await;
+                    }
+                }
+            }
 
             let cred = match resolve_credential(&self.session.config).await {
                 Ok(c) => c,
@@ -226,8 +298,7 @@ impl Agent {
                 &self.session.config.provider,
                 self.session.config.progress_updates,
             );
-            let tool_spec =
-                bash_tool_spec(&current_user, self.session.config.interactive);
+            let tool_spec = bash_tool_spec(&current_user, self.session.config.interactive);
             let wire_items = self.transcript.materialize_for_wire();
 
             let next_turn_no = self.session.meta.turn + 1;
@@ -249,13 +320,18 @@ impl Agent {
             });
 
             let retry_tx = events_tx.clone();
-            let provider_res = call_provider_with_retries(
+            let fallback_tx = events_tx.clone();
+            let provider_res = call_provider_with_options(
                 &self.session.config,
                 &cred,
                 &system_prompt,
                 &wire_items,
                 &tool_spec,
                 &self.session.id,
+                next_turn_no,
+                trace.as_mut(),
+                self.steer_rx.as_mut(),
+                &mut self.ws_disabled,
                 delta_tx,
                 |attempt, status, wait_s, detail| {
                     if let Some(tx) = &retry_tx {
@@ -267,6 +343,14 @@ impl Agent {
                         });
                     }
                 },
+                |msg, detail| {
+                    if let Some(tx) = &fallback_tx {
+                        let _ = tx.send(AgentEvent::TransportFallback {
+                            message: msg.to_string(),
+                            detail: detail.to_string(),
+                        });
+                    }
+                },
                 cancel.clone(),
             )
             .await;
@@ -275,11 +359,32 @@ impl Agent {
 
             let turn_out = match provider_res {
                 Ok(out) => {
+                    overflow_compacted_this_step = false;
                     let _ = self.transcript.mark_call_accepted();
                     out
                 }
                 Err(ProviderError::Cancelled) => {
                     end_status = "interrupted".into();
+                    break;
+                }
+                Err(ref err)
+                    if is_context_overflow_error(err) && !overflow_compacted_this_step =>
+                {
+                    overflow_compacted_this_step = true;
+                    if let Ok(Some(_)) = self
+                        .compact_internal(
+                            true,
+                            "overflow",
+                            trace.as_mut(),
+                            &emit,
+                            cancel.clone(),
+                        )
+                        .await
+                    {
+                        continue;
+                    }
+                    end_status = "error".into();
+                    final_reply = err.to_string();
                     break;
                 }
                 Err(ProviderError::TranscriptRejected { status, body })
@@ -338,9 +443,7 @@ impl Agent {
             }
 
             // Append model output items to transcript
-            self.transcript
-                .items
-                .extend(turn_out.new_transcript_items);
+            self.transcript.items.extend(turn_out.new_transcript_items);
             self.transcript.save(true)?;
 
             // If model made no tool calls, the turn is complete!
@@ -349,7 +452,7 @@ impl Agent {
                 break;
             }
 
-            // Execute each `bash` tool call
+            // Execute each `bash` tool call (with `pre_bash` & `post_bash` lifecycle hooks)
             let workdir = PathBuf::from(&self.session.config.workdir);
             for (idx, tc) in turn_out.tool_calls.iter().enumerate() {
                 if cancel.is_cancelled() {
@@ -358,8 +461,8 @@ impl Agent {
 
                 let parsed_args =
                     parse_bash_args(&tc.arguments, self.session.config.bash_timeout_s);
-                let args_val: Value =
-                    serde_json::from_str(&tc.arguments).unwrap_or_else(|_| json!({ "raw": tc.arguments }));
+                let args_val: Value = serde_json::from_str(&tc.arguments)
+                    .unwrap_or_else(|_| json!({ "raw": tc.arguments }));
 
                 emit(AgentEvent::ToolStart {
                     call_id: tc.call_id.clone(),
@@ -380,40 +483,68 @@ impl Agent {
                             (msg, false, "invalid args".to_string())
                         }
                         Ok(bargs) => {
-                            let (live_tx, mut live_rx) = mpsc::unbounded_channel::<String>();
-                            let ev_clone = events_tx.clone();
-                            let tail_handle = tokio::spawn(async move {
-                                while let Some(delta) = live_rx.recv().await {
-                                    if let Some(tx) = &ev_clone {
-                                        let _ = tx.send(AgentEvent::ToolOutput { delta });
-                                    }
-                                }
-                            });
-
-                            let exec_res = execute_bash(
-                                &bargs,
+                            if let Some(veto_reason) = run_pre_bash_hooks(
+                                &user_cfg,
+                                &self.session.config,
+                                &self.session.id,
                                 &workdir,
-                                &self.session.dir,
-                                self.session.meta.turn,
-                                idx + 1,
-                                self.session.config.tool_output_max_chars,
-                                Some(live_tx),
-                                cancel.clone(),
+                                &bargs.command,
                             )
-                            .await;
-
-                            let _ = tail_handle.await;
-
-                            match exec_res {
-                                Ok(outcome) => {
-                                    self.session.meta.commands_run += 1;
-                                    (outcome.output_for_model, outcome.ok, outcome.status_label)
-                                }
-                                Err(err) => (
-                                    format!("[harness] failed running bash: {err}"),
+                            .await
+                            {
+                                (
+                                    format!(
+                                        "[harness] command blocked by pre_bash hook: {veto_reason}"
+                                    ),
                                     false,
-                                    "spawn error".to_string(),
-                                ),
+                                    "blocked by hook".to_string(),
+                                )
+                            } else {
+                                let (live_tx, mut live_rx) = mpsc::unbounded_channel::<String>();
+                                let ev_clone = events_tx.clone();
+                                let tail_handle = tokio::spawn(async move {
+                                    while let Some(delta) = live_rx.recv().await {
+                                        if let Some(tx) = &ev_clone {
+                                            let _ = tx.send(AgentEvent::ToolOutput { delta });
+                                        }
+                                    }
+                                });
+
+                                let exec_res = execute_bash(
+                                    &bargs,
+                                    &workdir,
+                                    &self.session.dir,
+                                    self.session.meta.turn,
+                                    idx + 1,
+                                    self.session.config.tool_output_max_chars,
+                                    Some(live_tx),
+                                    cancel.clone(),
+                                )
+                                .await;
+
+                                let _ = tail_handle.await;
+
+                                match exec_res {
+                                    Ok(outcome) => {
+                                        self.session.meta.commands_run += 1;
+                                        run_post_bash_hooks(
+                                            &user_cfg,
+                                            &self.session.config,
+                                            &self.session.id,
+                                            &workdir,
+                                            &bargs.command,
+                                            outcome.exit_code.unwrap_or(-1),
+                                            outcome.duration_s,
+                                        )
+                                        .await;
+                                        (outcome.output_for_model, outcome.ok, outcome.status_label)
+                                    }
+                                    Err(err) => (
+                                        format!("[harness] failed running bash: {err}"),
+                                        false,
+                                        "spawn error".to_string(),
+                                    ),
+                                }
                             }
                         }
                     }
@@ -452,7 +583,7 @@ impl Agent {
             }
 
             // Mid-turn check: did the model edit `transcript.json` via `bash`?
-            self.process_transcript_edit(false, &emit);
+            self.process_transcript_edit(false, trace.as_mut(), &emit);
 
             // Append Freehand's signature post-turn meter line!
             if self.session.config.status_line {
@@ -468,7 +599,10 @@ impl Agent {
         // Finalize shadow-git turn snapshot & emit file changes summary
         if checkpoint_commit.is_some() {
             if let Ok(Some((start_sha, end_sha))) = self.snapshots.finish_checkpoint() {
-                if let Ok(diff) = self.snapshots.diff_commits(Some(&start_sha), Some(&end_sha)) {
+                if let Ok(diff) = self
+                    .snapshots
+                    .diff_commits(Some(&start_sha), Some(&end_sha))
+                {
                     if !diff.files.is_empty() {
                         emit(AgentEvent::Changes {
                             files: diff.files,
@@ -498,6 +632,19 @@ impl Agent {
             }),
         );
 
+        let workdir = PathBuf::from(&self.session.config.workdir);
+        run_turn_end_hooks(
+            &user_cfg,
+            &self.session.config,
+            &self.session.id,
+            &workdir,
+            &end_status,
+            self.session.meta.turn,
+            &final_reply,
+            elapsed_s,
+        )
+        .await;
+
         emit(AgentEvent::TurnEnd {
             status: end_status.clone(),
             summary: final_reply.clone(),
@@ -512,7 +659,181 @@ impl Agent {
         })
     }
 
-    fn process_transcript_edit(&mut self, by_user: bool, emit: &impl Fn(AgentEvent)) {
+    async fn compact_internal(
+        &mut self,
+        force: bool,
+        reason: &str,
+        mut trace: Option<&mut CallTrace>,
+        emit: &impl Fn(AgentEvent),
+        cancel: CancellationToken,
+    ) -> Result<Option<CompactionOutcome>> {
+        let settings = resolve_compaction_settings(&self.session.config);
+        let tokens_before = self
+            .session
+            .meta
+            .last_context_tokens
+            .max(self.transcript.estimated_tokens());
+
+        if !force {
+            let allow_edge = self.session.config.compaction.is_some();
+            let Some(limit) =
+                effective_compaction_threshold(&self.session.config, &settings, allow_edge)
+            else {
+                return Ok(None);
+            };
+            if tokens_before <= limit {
+                return Ok(None);
+            }
+        }
+
+        let Some(prepared) =
+            prepare_compaction(&self.transcript.items, settings.keep_recent_tokens, force)
+        else {
+            return Ok(None);
+        };
+
+        let original_items = self.transcript.items.clone();
+        let original_sha = self.transcript.transcript_sha.clone();
+        let saved_last_ctx = self.session.meta.last_context_tokens;
+
+        emit(AgentEvent::CompactionStart);
+
+        let cred = resolve_credential(&self.session.config).await?;
+        let mut summary_parts: Vec<String> = Vec::new();
+        let mut tasks: Vec<(&[Value], &str, bool)> = Vec::new();
+        if !prepared.history.is_empty() {
+            tasks.push((&prepared.history, &prepared.previous_summary, false));
+        }
+        if !prepared.split_prefix.is_empty() {
+            tasks.push((&prepared.split_prefix, "", true));
+        }
+        if tasks.is_empty() {
+            return Ok(None);
+        }
+
+        let mut ws_off = true; // Summarization uses tool-free single-turn HTTP SSE
+        for (slice, prev, is_split) in tasks {
+            let prompt_text = build_summary_prompt(slice, prev, is_split);
+            let mut tmp_tm = TranscriptManager::load_or_init(&self.session.dir)?;
+            tmp_tm.items.clear();
+            tmp_tm.push_user_message(&self.session.config.provider, &prompt_text, &[]);
+            let sum_wire = tmp_tm.items;
+
+            let (dummy_tx, _dummy_rx) = mpsc::unbounded_channel();
+            let out = call_provider_with_options(
+                &self.session.config,
+                &cred,
+                COMPACTION_SYSTEM_PROMPT,
+                &sum_wire,
+                &Value::Null,
+                &self.session.id,
+                self.session.meta.turn,
+                trace.as_deref_mut(),
+                None,
+                &mut ws_off,
+                dummy_tx,
+                |_, _, _, _| {},
+                |_, _| {},
+                cancel.clone(),
+            )
+            .await?;
+
+            self.apply_usage(&out.usage, cred.is_chatgpt_plan);
+            self.session.meta.last_context_tokens = saved_last_ctx;
+            if !out.assistant_text.trim().is_empty() {
+                summary_parts.push(out.assistant_text.trim().to_string());
+            }
+        }
+
+        let summary = summary_parts.join("\n\n");
+        if summary.trim().is_empty() {
+            return Ok(None);
+        }
+
+        // Ensure no concurrent manual edit happened while summarizing
+        let _ = self.transcript.load_if_edited();
+        if self.transcript.transcript_sha != original_sha {
+            return Ok(None);
+        }
+
+        let replacement = build_compacted_transcript_items(
+            &self.session.config.provider,
+            &summary,
+            &prepared.kept,
+        );
+
+        let est_before = estimate_compaction_tokens(&Value::Array(original_items.clone()));
+        let est_after = estimate_compaction_tokens(&Value::Array(replacement.clone()));
+        if !force && est_after >= est_before {
+            return Ok(None);
+        }
+
+        let archive_path = archive_pre_compaction_items(
+            &self.session.dir,
+            self.session.meta.turn,
+            &original_items,
+        )?;
+
+        if let Some(tr) = trace {
+            let _ = tr.record_edit(
+                self.session.meta.turn,
+                "compaction",
+                &original_items,
+                &replacement,
+            );
+        }
+
+        let old_items = original_items.len();
+        let new_items = replacement.len();
+        self.transcript.items = replacement;
+        self.transcript.edited_pending = true;
+        self.transcript.save(false)?;
+
+        let tokens_after = self.transcript.estimated_tokens();
+        self.session.meta.last_context_tokens = tokens_after;
+        self.session.meta.transcript_edits += 1;
+        let _ = self.session.save_meta();
+
+        let note = format!(
+            "Compacted context ({old_items} → {new_items} items, ~{} → ~{} tokens)",
+            fmt_commas(tokens_before),
+            fmt_commas(tokens_after),
+        );
+
+        self.session.append_journal(
+            "compaction",
+            self.session.meta.turn,
+            json!({
+                "note": note,
+                "reason": reason,
+                "tokens_before": tokens_before,
+                "tokens_after": tokens_after,
+                "estimated_tokens_after": tokens_after,
+                "old_items": old_items,
+                "new_items": new_items,
+                "archive": archive_path.to_string_lossy(),
+            }),
+        );
+
+        emit(AgentEvent::Compaction { note: note.clone() });
+
+        Ok(Some(CompactionOutcome {
+            tokens_before,
+            tokens_after,
+            old_items,
+            new_items,
+            archive_path,
+            summary,
+            note,
+        }))
+    }
+
+    fn process_transcript_edit(
+        &mut self,
+        by_user: bool,
+        trace: Option<&mut CallTrace>,
+        emit: &impl Fn(AgentEvent),
+    ) {
         match self.transcript.load_if_edited() {
             TranscriptEditOutcome::Unchanged => {}
             TranscriptEditOutcome::Invalid { error } => {
@@ -536,10 +857,18 @@ impl Agent {
                 tokens_before,
                 tokens_after,
             } => {
+                if let (Some(tr), Some((before_vec, after_vec))) =
+                    (trace, self.transcript.take_last_edit_pair())
+                {
+                    let when = if by_user { "between turns" } else { "mid-turn" };
+                    let _ = tr.record_edit(self.session.meta.turn, when, &before_vec, &after_vec);
+                }
                 self.session.meta.transcript_edits += 1;
                 self.session.meta.last_context_tokens = tokens_after;
                 let tail_clause = if tail_items > 0 {
-                    format!("; the {tail_items} items of the current turn were appended after them")
+                    format!(
+                        "; the {tail_items} items of the current turn were appended after them"
+                    )
                 } else {
                     String::new()
                 };
@@ -550,9 +879,7 @@ impl Agent {
                     self.transcript
                         .push_harness_note(&self.session.config.provider, &harness_note);
                 }
-                let ui_note = format!(
-                    "Edited context ({before_items} → {after_items} items)"
-                );
+                let ui_note = format!("Edited context ({before_items} → {after_items} items)");
                 self.session.append_journal(
                     "context_edit",
                     self.session.meta.turn,

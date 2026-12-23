@@ -10,16 +10,22 @@ anyhow.workspace = true
 async-stream.workspace = true
 axum.workspace = true
 base64.workspace = true
+chrono.workspace = true
+dirs.workspace = true
 freehand-core = { path = "../freehand-core" }
 hex.workspace = true
+libc.workspace = true
 open.workspace = true
 rand.workspace = true
+reqwest.workspace = true
+rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
+urlencoding.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

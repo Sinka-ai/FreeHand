@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-desktop-stat-paths"
+description = "Enables the desktop_stat_paths command without any pre-configured scope."
+commands.allow = ["desktop_stat_paths"]
+
+[[permission]]
+identifier = "deny-desktop-stat-paths"
+description = "Denies the desktop_stat_paths command without any pre-configured scope."
+commands.deny = ["desktop_stat_paths"]

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-notice-resize"
+description = "Enables the notice_resize command without any pre-configured scope."
+commands.allow = ["notice_resize"]
+
+[[permission]]
+identifier = "deny-notice-resize"
+description = "Denies the notice_resize command without any pre-configured scope."
+commands.deny = ["notice_resize"]

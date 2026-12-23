@@ -1,10 +1,20 @@
 use anyhow::Result;
 use freehand_core::agent::{Agent, AgentEvent, UserTurnInput};
+use freehand_core::config::UserConfig;
 use freehand_core::session::SessionHandle;
 use serde_json::json;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+use crate::usercommands::expand_user_slash_command;
+
+const HEADLESS_RESERVED_COMMANDS: &[&str] = &[
+    "quit", "exit", "q", "help", "h", "undo", "diff", "model", "effort", "new", "clear", "fork",
+    "branch", "rename", "thinking", "context", "status", "resume", "vim", "compact", "export",
+    "copy", "mcp", "skills", "usage", "theme",
+];
 
 pub async fn run_headless(
     session: SessionHandle,
@@ -15,6 +25,18 @@ pub async fn run_headless(
     let model = session.config.model.clone();
     let provider = session.config.provider.clone();
     let workdir = session.config.workdir.clone();
+
+    let workdir_path = PathBuf::from(&workdir);
+    let trusted = UserConfig::load()
+        .is_project_trusted(&workdir_path)
+        .unwrap_or(true);
+    let expanded_task = expand_user_slash_command(
+        &workdir_path,
+        trusted,
+        &task_text,
+        HEADLESS_RESERVED_COMMANDS,
+    )
+    .unwrap_or(task_text);
 
     if json_mode {
         println!(
@@ -89,6 +111,18 @@ pub async fn run_headless(
                         "tokens_before": tokens_before,
                         "tokens_after": tokens_after,
                     })),
+                    AgentEvent::CompactionStart => Some(json!({
+                        "type": "compaction_start",
+                    })),
+                    AgentEvent::Compaction { note } => Some(json!({
+                        "type": "compaction",
+                        "note": note,
+                    })),
+                    AgentEvent::TransportFallback { message, detail } => Some(json!({
+                        "type": "transport_fallback",
+                        "message": message,
+                        "detail": detail,
+                    })),
                     AgentEvent::Retry {
                         reason,
                         status,
@@ -138,6 +172,15 @@ pub async fn run_headless(
                     AgentEvent::ContextEdit { note, .. } => {
                         eprintln!("\x1b[33m⚡ {note}\x1b[0m");
                     }
+                    AgentEvent::CompactionStart => {
+                        eprintln!("\x1b[33m⏳ compacting context…\x1b[0m");
+                    }
+                    AgentEvent::Compaction { note } => {
+                        eprintln!("\x1b[33m✂ {note}\x1b[0m");
+                    }
+                    AgentEvent::TransportFallback { message, detail } => {
+                        eprintln!("\x1b[33m[fallback] {message} ({detail})\x1b[0m");
+                    }
                     AgentEvent::Retry {
                         attempt,
                         wait_s,
@@ -157,7 +200,7 @@ pub async fn run_headless(
     let res = agent
         .run_turn(
             Some(UserTurnInput {
-                text: task_text,
+                text: expanded_task,
                 image_data_urls: Vec::new(),
             }),
             Some(ev_tx),
@@ -167,11 +210,9 @@ pub async fn run_headless(
 
     let _ = printer.await;
 
-    if !json_mode {
-        if !res.final_reply.is_empty() {
-            println!("{}", res.final_reply);
-            let _ = io::stdout().flush();
-        }
+    if !json_mode && !res.final_reply.is_empty() {
+        println!("{}", res.final_reply);
+        let _ = io::stdout().flush();
     }
 
     if res.status == "error" {

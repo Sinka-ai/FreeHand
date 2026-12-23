@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-notice-pointer"
+description = "Enables the notice_pointer command without any pre-configured scope."
+commands.allow = ["notice_pointer"]
+
+[[permission]]
+identifier = "deny-notice-pointer"
+description = "Denies the notice_pointer command without any pre-configured scope."
+commands.deny = ["notice_pointer"]

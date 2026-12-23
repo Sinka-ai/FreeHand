@@ -89,6 +89,7 @@ pub enum CredentialSource {
     ChatGptOAuth { email: Option<String> },
     Environment { var: String },
     SavedKey { var: String },
+    CloudAuth { label: String },
     LocalUnauthenticated,
 }
 
@@ -107,6 +108,7 @@ impl ResolvedCredential {
             }
             CredentialSource::Environment { var } => format!("${var}"),
             CredentialSource::SavedKey { var } => format!("{var} (saved)"),
+            CredentialSource::CloudAuth { label } => label.clone(),
             CredentialSource::LocalUnauthenticated => "local endpoint".into(),
         }
     }
@@ -128,6 +130,30 @@ pub fn key_env_for_config(cfg: &SessionConfig) -> Option<String> {
             }
         }
     }
+    let lower_base = base.to_lowercase();
+    if cfg.provider == "bedrock"
+        || cfg.provider == "bedrock-openai"
+        || lower_base.contains(".amazonaws.com")
+    {
+        return Some("AWS_BEARER_TOKEN_BEDROCK".into());
+    }
+    if cfg.provider == "azure" || lower_base.contains(".openai.azure.com") {
+        return Some("AZURE_OPENAI_API_KEY".into());
+    }
+    if cfg.provider == "azure-claude" || lower_base.contains(".services.ai.azure.com") {
+        return Some("ANTHROPIC_FOUNDRY_API_KEY".into());
+    }
+    if cfg.provider == "vertex"
+        || cfg.provider == "vertex-claude"
+        || cfg.auth == "google"
+        || lower_base.contains("aiplatform.googleapis.com")
+    {
+        return Some("GOOGLE_OAUTH_ACCESS_TOKEN".into());
+    }
+    if cfg.provider == "copilot" {
+        return Some("COPILOT_GITHUB_TOKEN".into());
+    }
+
     let official = default_api_base_for_provider(&cfg.provider).trim_end_matches('/');
     if base.eq_ignore_ascii_case(official) {
         return match cfg.provider.as_str() {
@@ -142,6 +168,7 @@ pub fn key_env_for_config(cfg: &SessionConfig) -> Option<String> {
 
 pub async fn resolve_credential(cfg: &SessionConfig) -> Result<ResolvedCredential> {
     let store = AuthStore::load();
+    let lower_base = cfg.api_base.to_lowercase();
 
     // 1. Check ChatGPT OAuth if using openai-responses against official OpenAI API without custom key env
     let is_official_openai = cfg
@@ -158,7 +185,7 @@ pub async fn resolve_credential(cfg: &SessionConfig) -> Result<ResolvedCredentia
                 let mut token = acc.access_token.clone();
                 let now = chrono::Utc::now().timestamp() as f64;
                 if acc.expires_at > 0.0 && (acc.expires_at - now) < 300.0 {
-                    if let Ok(refreshed) = refresh_oauth_account(acc).await {
+                    if let Ok(refreshed) = crate::oauth::refresh_chatgpt_oauth_account(acc).await {
                         token = refreshed;
                     }
                 }
@@ -170,6 +197,40 @@ pub async fn resolve_credential(cfg: &SessionConfig) -> Result<ResolvedCredentia
                     is_chatgpt_plan: true,
                 });
             }
+        }
+    }
+
+    // 1b. GitHub Copilot (`provider = "copilot"`)
+    if cfg.provider == "copilot" {
+        if let Ok((tok, label)) = crate::cloud_providers::resolve_copilot_raw_token(&store).await {
+            return Ok(ResolvedCredential {
+                token: tok,
+                source: CredentialSource::CloudAuth { label },
+                is_chatgpt_plan: false,
+            });
+        }
+        if lower_base.contains("://localhost") || lower_base.contains("://127.0.0.1") {
+            return Ok(ResolvedCredential {
+                token: String::new(),
+                source: CredentialSource::LocalUnauthenticated,
+                is_chatgpt_plan: false,
+            });
+        }
+    }
+
+    // 1c. Google Vertex AI (`vertex` / `vertex-claude` / `auth == "google"` / `aiplatform.googleapis.com`)
+    if cfg.provider == "vertex"
+        || cfg.provider == "vertex-claude"
+        || cfg.auth == "google"
+        || lower_base.contains("aiplatform.googleapis.com")
+    {
+        if let Ok((tok, label)) = crate::cloud_providers::resolve_google_vertex_token(&store).await
+        {
+            return Ok(ResolvedCredential {
+                token: tok,
+                source: CredentialSource::CloudAuth { label },
+                is_chatgpt_plan: false,
+            });
         }
     }
 
@@ -195,8 +256,44 @@ pub async fn resolve_credential(cfg: &SessionConfig) -> Result<ResolvedCredentia
         }
     }
 
-    // 3. Allow unauthenticated localhost endpoints (e.g. Ollama / llama.cpp / vLLM)
-    if cfg.api_base.contains("://localhost") || cfg.api_base.contains("://127.0.0.1") {
+    // 2b. Amazon Bedrock AWS SigV4 fallback (`AWS_ACCESS_KEY_ID` + `AWS_SECRET_ACCESS_KEY`)
+    if cfg.provider == "bedrock"
+        || cfg.provider == "bedrock-openai"
+        || lower_base.contains(".amazonaws.com")
+    {
+        if let Some(sigv4) = crate::cloud_providers::AwsSigV4Credentials::from_env_or_profile() {
+            return Ok(ResolvedCredential {
+                // Empty bearer token signals `call_bedrock_*` to sign the request with AWS SigV4
+                token: String::new(),
+                source: CredentialSource::CloudAuth {
+                    label: format!("AWS SigV4 ({})", sigv4.access_key_id),
+                },
+                is_chatgpt_plan: false,
+            });
+        }
+    }
+
+    // 2c. Azure Foundry secondary `AZURE_API_KEY` env check
+    if cfg.provider == "azure-claude" || lower_base.contains(".services.ai.azure.com") {
+        if let Ok(val) = std::env::var("AZURE_API_KEY") {
+            if !val.trim().is_empty() {
+                return Ok(ResolvedCredential {
+                    token: val.trim().to_string(),
+                    source: CredentialSource::Environment {
+                        var: "AZURE_API_KEY".into(),
+                    },
+                    is_chatgpt_plan: false,
+                });
+            }
+        }
+    }
+
+    // 3. Allow unauthenticated localhost endpoints (e.g. Ollama / llama.cpp / vLLM / local test mocks)
+    if lower_base.contains("://localhost")
+        || lower_base.contains("://127.0.0.1")
+        || lower_base.starts_with("ws://127.0.0.1")
+        || lower_base.starts_with("ws://localhost")
+    {
         return Ok(ResolvedCredential {
             token: String::new(),
             source: CredentialSource::LocalUnauthenticated,
@@ -211,58 +308,6 @@ pub async fn resolve_credential(cfg: &SessionConfig) -> Result<ResolvedCredentia
         cfg.api_base,
         hint
     ))
-}
-
-async fn refresh_oauth_account(acc: &OAuthAccount) -> Result<String> {
-    let refresh_tok = acc
-        .refresh_token
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("no refresh_token"))?;
-    let issuer = if acc.issuer.is_empty() {
-        "https://auth.openai.com"
-    } else {
-        acc.issuer.trim_end_matches('/')
-    };
-    let url = format!("{issuer}/oauth/token");
-    let client = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()?;
-    let resp = client
-        .post(&url)
-        .json(&serde_json::json!({
-            "grant_type": "refresh_token",
-            "client_id": acc.client_id,
-            "refresh_token": refresh_tok,
-        }))
-        .send()
-        .await?;
-    if !resp.status().is_success() {
-        return Err(anyhow!("OAuth token refresh failed: {}", resp.status()));
-    }
-    let body: Value = resp.json().await?;
-    let new_access = body
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| anyhow!("missing access_token in refresh response"))?
-        .to_string();
-
-    let mut store = AuthStore::load();
-    let key = store
-        .active
-        .clone()
-        .unwrap_or_else(|| acc.subject.clone());
-    if let Some(target) = store.accounts.get_mut(&key) {
-        target.access_token = new_access.clone();
-        if let Some(rt) = body.get("refresh_token").and_then(|v| v.as_str()) {
-            target.refresh_token = Some(rt.to_string());
-        }
-        if let Some(exp) = body.get("expires_in").and_then(|v| v.as_f64()) {
-            target.expires_at = chrono::Utc::now().timestamp() as f64 + exp;
-        }
-        let _ = store.save();
-    }
-    Ok(new_access)
 }
 
 pub fn save_service_api_key(service_or_env: &str, key: &str) -> Result<String> {
@@ -342,13 +387,32 @@ pub fn list_credential_statuses() -> Vec<CredentialStatusItem> {
             .get(env_var)
             .filter(|v| !v.trim().is_empty())
             .is_some();
-        let (present, source) = if from_env {
+        let (mut present, mut source) = if from_env {
             (true, "environment")
         } else if from_saved {
             (true, "saved")
         } else {
             (false, "")
         };
+        if !present && (svc.id == "bedrock" || svc.id == "bedrock-openai") {
+            if crate::cloud_providers::AwsSigV4Credentials::from_env_or_profile().is_some() {
+                present = true;
+                source = "aws-sigv4";
+            }
+        } else if !present && (svc.id == "vertex" || svc.id == "vertex-claude") {
+            if crate::cloud_providers::google_adc_file_path().is_some() {
+                present = true;
+                source = "google-adc";
+            }
+        } else if !present && svc.id == "copilot" {
+            let has_gh_env = ["GH_TOKEN", "GITHUB_TOKEN"]
+                .iter()
+                .any(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()).is_some());
+            if has_gh_env {
+                present = true;
+                source = "environment";
+            }
+        }
         out.push(CredentialStatusItem {
             id: svc.id.into(),
             name: svc.name.into(),

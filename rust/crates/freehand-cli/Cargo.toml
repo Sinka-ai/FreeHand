@@ -11,14 +11,26 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+arboard.workspace = true
+base64.workspace = true
+chrono.workspace = true
 clap.workspace = true
 crossterm.workspace = true
+dirs.workspace = true
 freehand-core = { path = "../freehand-core" }
 freehand-web = { path = "../freehand-web" }
 futures-util.workspace = true
+hex.workspace = true
+libc.workspace = true
 open.workspace = true
 ratatui.workspace = true
+reqwest.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 unicode-width.workspace = true
+url.workspace = true
+uuid.workspace = true

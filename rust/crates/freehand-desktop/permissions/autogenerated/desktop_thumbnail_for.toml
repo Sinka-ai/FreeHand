@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-desktop-thumbnail-for"
+description = "Enables the desktop_thumbnail_for command without any pre-configured scope."
+commands.allow = ["desktop_thumbnail_for"]
+
+[[permission]]
+identifier = "deny-desktop-thumbnail-for"
+description = "Denies the desktop_thumbnail_for command without any pre-configured scope."
+commands.deny = ["desktop_thumbnail_for"]
