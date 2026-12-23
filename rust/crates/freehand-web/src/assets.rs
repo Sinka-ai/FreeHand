@@ -1,5 +1,4 @@
-/// Embeds the untouched Freehand vanilla-JS/CSS/SVG frontend (`src/freehand/web/*`) directly into the Rust binary
-/// so `freehand web` and `freehand-desktop` work standalone anywhere with zero external static asset dependencies.
+//! Bundled assets shared by the browser UI and the desktop client.
 
 pub struct StaticAsset {
     pub content_type: &'static str,

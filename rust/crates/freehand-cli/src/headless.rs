@@ -1,5 +1,5 @@
 use anyhow::Result;
-use freehand_core::agent::{Agent, AgentEvent, UserTurnInput};
+use freehand_core::agent::{Agent, AgentEvent, TurnResult, UserTurnInput};
 use freehand_core::config::UserConfig;
 use freehand_core::session::SessionHandle;
 use serde_json::json;
@@ -16,10 +16,50 @@ const HEADLESS_RESERVED_COMMANDS: &[&str] = &[
     "copy", "mcp", "skills", "usage", "theme",
 ];
 
+fn exit_code(status: &str) -> i32 {
+    match status {
+        "replied" | "done" => 0,
+        "interrupted" => 130,
+        _ => 1,
+    }
+}
+
+fn final_output(
+    res: &TurnResult,
+    mut stdout: impl Write,
+    mut stderr: impl Write,
+) -> io::Result<i32> {
+    let code = exit_code(&res.status);
+    if code == 0 {
+        if !res.final_reply.is_empty() {
+            writeln!(stdout, "{}", res.final_reply)?;
+            stdout.flush()?;
+        }
+    } else if res.final_reply.is_empty() {
+        writeln!(stderr, "Turn ended: {}", res.status)?;
+    } else {
+        writeln!(stderr, "{}", res.final_reply)?;
+    }
+    Ok(code)
+}
+
+fn report_error(error: anyhow::Error, json_mode: bool) -> i32 {
+    if json_mode {
+        println!(
+            "{}",
+            json!({ "type": "result", "status": "error", "summary": error.to_string() })
+        );
+    } else {
+        eprintln!("{error}");
+    }
+    1
+}
+
 pub async fn run_headless(
     session: SessionHandle,
     task_text: String,
     json_mode: bool,
+    resumed: bool,
 ) -> Result<i32> {
     let sid = session.id.clone();
     let model = session.config.model.clone();
@@ -27,9 +67,7 @@ pub async fn run_headless(
     let workdir = session.config.workdir.clone();
 
     let workdir_path = PathBuf::from(&workdir);
-    let trusted = UserConfig::load()
-        .is_project_trusted(&workdir_path)
-        .unwrap_or(true);
+    let trusted = UserConfig::load().project_instructions_enabled(&session.config);
     let expanded_task = expand_user_slash_command(
         &workdir_path,
         trusted,
@@ -45,6 +83,10 @@ pub async fn run_headless(
                 "schema": 1,
                 "type": "session",
                 "session_id": sid,
+                "id": sid,
+                "path": session.dir,
+                "version": freehand_core::VERSION,
+                "resumed": resumed,
                 "provider": provider,
                 "model": model,
                 "workdir": workdir,
@@ -52,10 +94,13 @@ pub async fn run_headless(
         );
     }
 
-    let mut agent = Agent::new(session)?;
+    let mut agent = match Agent::new(session) {
+        Ok(agent) => agent,
+        Err(error) => return Ok(report_error(error, json_mode)),
+    };
     let cancel = CancellationToken::new();
     let cancel_ctrlc = cancel.clone();
-    tokio::spawn(async move {
+    let interrupt = tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
             cancel_ctrlc.cancel();
         }
@@ -133,16 +178,6 @@ pub async fn run_headless(
                         "wait_s": wait_s,
                         "attempt": attempt,
                     })),
-                    AgentEvent::TurnEnd {
-                        status,
-                        summary,
-                        elapsed_s,
-                    } => Some(json!({
-                        "type": "result",
-                        "status": status,
-                        "summary": summary,
-                        "elapsed_s": elapsed_s,
-                    })),
                     _ => None,
                 };
                 if let Some(v) = line_val {
@@ -202,18 +237,62 @@ pub async fn run_headless(
             Some(ev_tx),
             cancel,
         )
-        .await?;
-
-    let _ = printer.await;
-
-    if !json_mode && !res.final_reply.is_empty() {
-        println!("{}", res.final_reply);
-        let _ = io::stdout().flush();
+        .await;
+    interrupt.abort();
+    printer.await?;
+    let res = match res {
+        Ok(res) => res,
+        Err(error) => return Ok(report_error(error, json_mode)),
+    };
+    if !json_mode {
+        return Ok(final_output(&res, io::stdout(), io::stderr())?);
     }
+    let meta = &agent.session.meta;
+    println!(
+        "{}",
+        json!({
+            "type": "result",
+            "status": res.status,
+            "summary": res.final_reply,
+            "elapsed_s": res.elapsed_s,
+            "session": agent.session.dir,
+            "model": model,
+            "usage": {
+                "model_calls": meta.turn,
+                "tool_calls": meta.commands_run,
+                "input_tokens": meta.input_tokens,
+                "cached_tokens": meta.cached_tokens,
+                "output_tokens": meta.output_tokens,
+                "cost_usd": meta.cost_usd,
+            },
+        })
+    );
+    Ok(exit_code(&res.status))
+}
 
-    if res.status == "error" {
-        Ok(1)
-    } else {
-        Ok(0)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_and_interruptions_cannot_be_mistaken_for_answers() {
+        for (status, code) in [
+            ("interrupted", 130),
+            ("stopped_max_turns", 1),
+            ("error", 1),
+            ("replied", 0),
+        ] {
+            let result = TurnResult {
+                status: status.into(),
+                final_reply: status.into(),
+                elapsed_s: 0.1,
+                turns_used: 1,
+            };
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            assert_eq!(final_output(&result, &mut out, &mut err).unwrap(), code);
+            assert_eq!(out.is_empty(), code != 0);
+            assert_eq!(err.is_empty(), code == 0);
+        }
     }
 }

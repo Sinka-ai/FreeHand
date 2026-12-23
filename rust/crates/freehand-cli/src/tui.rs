@@ -10,6 +10,7 @@ use crossterm::terminal::{
 };
 use freehand_core::agent::{fmt_commas, Agent, AgentEvent, UserTurnInput};
 use freehand_core::auth::list_credential_statuses;
+use freehand_core::bash::{execute_bash, BashArgs};
 use freehand_core::config::{lookup_model_metadata, UserConfig};
 use freehand_core::export::{export_session_html, export_session_markdown};
 use freehand_core::mcp::{list_mcp_servers, list_mcp_tools};
@@ -34,13 +35,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
 use std::time::{Duration, Instant};
-use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use crate::usercommands::{
     detect_at_path_token, discover_user_commands, expand_user_slash_command, UserCommandKind,
 };
+use crate::ResumeOptions;
 
 pub const BUILTIN_TUI_COMMANDS: &[&str] = &[
     "quit", "exit", "q", "help", "h", "undo", "diff", "model", "effort", "new", "clear", "fork",
@@ -221,6 +222,7 @@ struct ResumeModalState {
     all_folders: bool,
     sessions: Vec<SessionHandle>,
     selected_idx: usize,
+    startup: Option<ResumeOptions>,
 }
 
 enum ActiveModal {
@@ -241,6 +243,7 @@ enum WorkerDone {
     },
     NoticeMessage(String),
     ErrorMessage(String),
+    ShellFinished(Result<ChatEntry>),
 }
 
 struct TuiApp {
@@ -516,7 +519,7 @@ impl TuiApp {
         }));
     }
 
-    fn open_resume_modal(&mut self) {
+    fn open_resume_modal(&mut self, startup: Option<ResumeOptions>) {
         if self.busy {
             self.entries.push(ChatEntry::Notice(
                 "Interrupt the running turn before switching sessions.".into(),
@@ -537,6 +540,7 @@ impl TuiApp {
             all_folders,
             sessions,
             selected_idx,
+            startup,
         }));
     }
 
@@ -731,7 +735,7 @@ fn filter_sessions_for_resume(workdir: &str, all_folders: bool) -> Vec<SessionHa
 pub async fn run_interactive_tui(
     session: SessionHandle,
     initial_message: Option<String>,
-    open_resume_on_start: bool,
+    picker: Option<ResumeOptions>,
 ) -> Result<()> {
     let orig_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -746,13 +750,7 @@ pub async fn run_interactive_tui(
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
-    let res = run_event_loop(
-        &mut terminal,
-        session,
-        initial_message,
-        open_resume_on_start,
-    )
-    .await;
+    let res = run_event_loop(&mut terminal, session, initial_message, picker).await;
 
     let _ = disable_raw_mode();
     let _ = execute!(
@@ -768,14 +766,14 @@ async fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     session: SessionHandle,
     initial_message: Option<String>,
-    open_resume_on_start: bool,
+    picker: Option<ResumeOptions>,
 ) -> Result<()> {
     let mut app = TuiApp::new(session);
     let (ev_tx, mut ev_rx) = mpsc::unbounded_channel::<AgentEvent>();
     let (done_tx, mut done_rx) = mpsc::unbounded_channel::<WorkerDone>();
 
-    if open_resume_on_start {
-        app.open_resume_modal();
+    if let Some(options) = picker {
+        app.open_resume_modal(Some(options));
     } else if let Some(first_msg) = initial_message.filter(|s| !s.trim().is_empty()) {
         submit_or_expand_input(&mut app, &first_msg, &ev_tx, &done_tx).await;
     }
@@ -796,8 +794,10 @@ async fn run_event_loop(
         if app.should_quit {
             if let Some(c) = &app.cancel {
                 c.cancel();
+                app.activity = "Stopping…".into();
+            } else {
+                break;
             }
-            break;
         }
 
         tokio::select! {
@@ -810,6 +810,10 @@ async fn run_event_loop(
                 app.apply_agent_event(aev);
             }
             Some(done_msg) = done_rx.recv() => {
+                // Drain the previous turn before accepting input for a different session.
+                while let Ok(event) = ev_rx.try_recv() {
+                    app.apply_agent_event(event);
+                }
                 match done_msg {
                     WorkerDone::Finished { session: updated, status, error } => {
                         app.session = updated;
@@ -839,10 +843,20 @@ async fn run_event_loop(
                     WorkerDone::ErrorMessage(err) => {
                         app.entries.push(ChatEntry::Error(err));
                     }
+                    WorkerDone::ShellFinished(result) => {
+                        app.busy = false;
+                        app.cancel = None;
+                        app.activity = "Ready".into();
+                        app.project_files_loaded_at = None;
+                        app.entries.push(result.unwrap_or_else(|e| ChatEntry::Error(e.to_string())));
+                    }
                 }
             }
-            Some(Ok(ct_ev)) = term_events.next() => {
-                handle_crossterm_event(&mut app, ct_ev, &ev_tx, &done_tx).await;
+            event = term_events.next(), if !app.should_quit => {
+                match event {
+                    Some(Ok(ct_ev)) => handle_crossterm_event(&mut app, ct_ev, &ev_tx, &done_tx).await,
+                    Some(Err(_)) | None => app.should_quit = true,
+                }
             }
         }
     }
@@ -1071,9 +1085,9 @@ async fn submit_or_expand_input(
             }
         }
     } else if let Some(priv_cmd) = submitted.strip_prefix("!!") {
-        run_inline_shell(app, priv_cmd.trim(), false).await;
+        start_inline_shell(app, priv_cmd.trim(), false, done_tx.clone());
     } else if let Some(shared_cmd) = submitted.strip_prefix('!') {
-        run_inline_shell(app, shared_cmd.trim(), true).await;
+        start_inline_shell(app, shared_cmd.trim(), true, done_tx.clone());
     } else if app.busy {
         app.entries.push(ChatEntry::Notice(
             "Agent is currently busy — press Esc or Ctrl+C to interrupt first.".into(),
@@ -1309,6 +1323,10 @@ async fn handle_crossterm_event(
                 }
                 KeyCode::Enter => {
                     let submitted = app.input.trim().to_string();
+                    if app.busy && !matches!(submitted.as_str(), "/quit" | "/exit" | "/q") {
+                        app.activity = "Busy. Draft retained. Press Esc to interrupt.".into();
+                        return;
+                    }
                     app.input.clear();
                     app.cursor_chars = 0;
                     app.history_pos = None;
@@ -1520,12 +1538,7 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
                         .messages
                         .get(target_idx)
                         .and_then(|m| m.commit.clone())
-                        .or_else(|| {
-                            snaps
-                                .load_entries()
-                                .get(target_idx)
-                                .map(|e| e.commit.clone())
-                        });
+                        .filter(|commit| !commit.trim().is_empty());
 
                     match commit_opt {
                         Some(commit) => {
@@ -1543,13 +1556,10 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
                             }
                         }
                         None => {
-                            if !mode.includes_conversation() {
-                                app.entries.push(ChatEntry::Error(
-                                    "No file snapshot commit recorded for that turn.".into(),
-                                ));
-                                return;
-                            }
-                            summary_parts.push("no file checkpoint recorded".into());
+                            app.entries.push(ChatEntry::Error(
+                                "No file checkpoint for this turn. Select Conversation to rewind only the chat.".into(),
+                            ));
+                            return;
                         }
                     }
                 }
@@ -1641,6 +1651,7 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
 
             match key.code {
                 KeyCode::Esc => {
+                    app.should_quit = st.startup.is_some();
                     return;
                 }
                 KeyCode::Up | KeyCode::Char('k') => {
@@ -1653,7 +1664,13 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
                 }
                 KeyCode::Enter => {
                     if let Some(chosen) = st.sessions.get(st.selected_idx) {
-                        match SessionHandle::load_dir(&chosen.dir) {
+                        let loaded = SessionHandle::load_dir(&chosen.dir).and_then(|session| {
+                            match &st.startup {
+                                Some(options) => options.apply(session),
+                                None => Ok(session),
+                            }
+                        });
+                        match loaded {
                             Ok(loaded) => {
                                 let title = if loaded.record.title.is_empty() {
                                     loaded.id.clone()
@@ -1673,10 +1690,14 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
                                     "Could not load session {}: {e}",
                                     chosen.id
                                 )));
+                                if st.startup.is_some() {
+                                    app.modal = Some(modal);
+                                }
                                 return;
                             }
                         }
                     }
+                    app.modal = Some(modal);
                     return;
                 }
                 _ => {}
@@ -1687,69 +1708,93 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
     app.modal = Some(modal);
 }
 
-async fn run_inline_shell(app: &mut TuiApp, cmd_str: &str, share_with_model: bool) {
-    if cmd_str.is_empty() {
+fn start_inline_shell(
+    app: &mut TuiApp,
+    command: &str,
+    shared: bool,
+    done_tx: mpsc::UnboundedSender<WorkerDone>,
+) {
+    if command.is_empty() || app.busy {
         return;
     }
-    let workdir = PathBuf::from(&app.session.config.workdir);
-    let out = Command::new("bash")
-        .arg("-lc")
-        .arg(cmd_str)
-        .current_dir(&workdir)
-        .stdin(Stdio::null())
-        .output()
-        .await;
+    let cancel = CancellationToken::new();
+    app.cancel = Some(cancel.clone());
+    app.busy = true;
+    app.activity = "Running shell…".into();
+    let session = app.session.clone();
+    let command = command.to_string();
+    tokio::spawn(async move {
+        let result = run_inline_shell(&session, command, shared, cancel).await;
+        let _ = done_tx.send(WorkerDone::ShellFinished(result));
+    });
+}
 
-    match out {
-        Ok(o) => {
-            let mut text = String::from_utf8_lossy(&o.stdout).to_string();
-            let err = String::from_utf8_lossy(&o.stderr);
-            if !err.is_empty() {
-                if !text.is_empty() && !text.ends_with('\n') {
-                    text.push('\n');
-                }
-                text.push_str(&err);
-            }
-            let rc = o.status.code().unwrap_or(-1);
-            if share_with_model {
-                if let Ok(mut tm) = TranscriptManager::load_or_init(&app.session.dir) {
-                    let note = format!("[user ran `$ {cmd_str}` (exit {rc})]\n{text}");
-                    tm.push_harness_note(&app.session.config.provider, &note);
-                    let _ = tm.save(true);
-                }
-            }
-            app.session.append_journal(
-                "shell",
-                app.session.meta.turn,
-                serde_json::json!({
-                    "command": cmd_str,
-                    "rc": rc,
-                    "output": text,
-                    "shared": share_with_model,
-                }),
-            );
-            let label = if share_with_model {
-                format!("exit {rc} · shared in context")
-            } else {
-                format!("exit {rc} · local only")
-            };
-            app.entries.push(ChatEntry::Tool {
-                command: cmd_str.to_string(),
-                description: Some(if share_with_model {
-                    "!shell (shared)".into()
-                } else {
-                    "!!shell (local)".into()
-                }),
-                output: text,
-                status: Some((rc == 0, label)),
-            });
-            app.project_files_loaded_at = None;
-        }
-        Err(e) => {
-            app.entries
-                .push(ChatEntry::Error(format!("Failed running shell: {e}")));
-        }
+async fn run_inline_shell(
+    session: &SessionHandle,
+    command: String,
+    shared: bool,
+    cancel: CancellationToken,
+) -> Result<ChatEntry> {
+    let args = BashArgs {
+        command,
+        description: None,
+        timeout_s: session.config.bash_timeout_s.clamp(1, 86_400),
+    };
+    // Local-only shell output must stay out of the session, including its on-disk logs.
+    let private_dir = (!shared).then(tempfile::tempdir).transpose()?;
+    let output_root = private_dir
+        .as_ref()
+        .map_or(session.dir.as_path(), |dir| dir.path());
+    let outcome = execute_bash(
+        &args,
+        Path::new(&session.config.workdir),
+        output_root,
+        session.meta.turn,
+        uuid::Uuid::new_v4().as_u128() as usize,
+        session.config.tool_output_max_chars,
+        None,
+        cancel,
+    )
+    .await?;
+    if outcome.interrupted {
+        return Ok(ChatEntry::Notice("Shell command interrupted.".into()));
     }
+    let rc = outcome.exit_code.unwrap_or(-1);
+    let text = outcome
+        .output_for_model
+        .rsplit_once('\n')
+        .map(|(body, _)| body)
+        .unwrap_or("");
+    let visibility = if shared {
+        let mut tm = TranscriptManager::load_or_init(&session.dir)?;
+        let note = format!("[user ran `$ {}` (exit {rc})]\n{text}", args.command);
+        tm.push_harness_note(&session.config.provider, &note);
+        tm.save(true)?;
+        session.append_journal(
+            "shell",
+            session.meta.turn,
+            serde_json::json!({ "command": args.command, "rc": rc, "output": text, "shared": true }),
+        );
+        "shared in context"
+    } else {
+        "local only"
+    };
+    Ok(ChatEntry::Tool {
+        command: args.command,
+        description: Some(
+            if shared {
+                "!shell (shared)"
+            } else {
+                "!!shell (local)"
+            }
+            .into(),
+        ),
+        output: text.to_string(),
+        status: Some((
+            outcome.ok,
+            format!("{} · {visibility}", outcome.status_label),
+        )),
+    })
 }
 
 /// Executes a built-in slash command or expands a custom Markdown command / skill into `Some(prompt_to_send)`.
@@ -1769,9 +1814,7 @@ fn handle_slash_command(
         }
         "help" | "h" => {
             let workdir = PathBuf::from(&app.session.config.workdir);
-            let trusted = UserConfig::load()
-                .is_project_trusted(&workdir)
-                .unwrap_or(true);
+            let trusted = UserConfig::load().project_instructions_enabled(&app.session.config);
             let custom = discover_user_commands(&workdir, trusted, BUILTIN_TUI_COMMANDS);
             let mut msg = String::from(
                 "Commands:\n  \
@@ -1916,7 +1959,7 @@ fn handle_slash_command(
                 return None;
             }
             if arg.is_empty() {
-                app.open_resume_modal();
+                app.open_resume_modal(None);
             } else {
                 match SessionHandle::load_by_id_or_prefix(arg) {
                     Ok(loaded) => {
@@ -2225,9 +2268,7 @@ fn handle_slash_command(
         }
         "skills" => {
             let workdir = PathBuf::from(&app.session.config.workdir);
-            let trusted = UserConfig::load()
-                .is_project_trusted(&workdir)
-                .unwrap_or(true);
+            let trusted = UserConfig::load().project_instructions_enabled(&app.session.config);
             let skills = discover_skills(&workdir, trusted);
             if skills.is_empty() {
                 app.entries.push(ChatEntry::Notice(
@@ -2359,9 +2400,7 @@ fn handle_slash_command(
         _ => {
             // Check custom Markdown commands (/init, /review, ~/.freehand/commands/*.md, <repo>/.freehand/commands/*.md) & SKILL.md skills!
             let workdir = PathBuf::from(&app.session.config.workdir);
-            let trusted = UserConfig::load()
-                .is_project_trusted(&workdir)
-                .unwrap_or(true);
+            let trusted = UserConfig::load().project_instructions_enabled(&app.session.config);
             if let Some(expanded) =
                 expand_user_slash_command(&workdir, trusted, raw, BUILTIN_TUI_COMMANDS)
             {
@@ -2412,7 +2451,13 @@ fn extract_last_fenced_code_block(markdown: &str) -> Option<String> {
 
 fn collect_project_files(workdir: &Path) -> Vec<String> {
     if let Ok(out) = StdCommand::new("git")
-        .args(["ls-files", "--cached", "--others", "--exclude-standard"])
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
         .current_dir(workdir)
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -2420,16 +2465,14 @@ fn collect_project_files(workdir: &Path) -> Vec<String> {
     {
         if out.status.success() {
             let mut files: Vec<String> = String::from_utf8_lossy(&out.stdout)
-                .lines()
-                .map(|s| s.trim().to_string())
+                .split('\0')
+                .map(str::to_owned)
                 .filter(|s| !s.is_empty())
                 .take(10_000)
                 .collect();
             files.sort();
             files.dedup();
-            if !files.is_empty() {
-                return files;
-            }
+            return files;
         }
     }
 
@@ -3230,4 +3273,121 @@ fn char_to_byte_idx(s: &str, char_pos: usize) -> usize {
         .nth(char_pos)
         .map(|(i, _)| i)
         .unwrap_or(s.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::test_env_lock;
+
+    fn session(root: &Path) -> SessionHandle {
+        std::env::set_var("FREEHAND_HOME", root.join("home"));
+        let project = root.join("project");
+        fs::create_dir_all(&project).unwrap();
+        SessionHandle::create(CreateSessionOpts {
+            cwd: Some(project),
+            interactive: true,
+            ..Default::default()
+        })
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn startup_picker_forks_the_selected_session_without_modifying_the_source() {
+        let _guard = test_env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let first = session(tmp.path());
+        let second = session(tmp.path());
+        let mut app = TuiApp::new(first.clone());
+        app.open_resume_modal(Some(ResumeOptions {
+            fork: true,
+            model: Some("selected-model".into()),
+            effort: Some("low".into()),
+        }));
+        let Some(ActiveModal::Resume(picker)) = app.modal.as_mut() else {
+            panic!()
+        };
+        picker.selected_idx = picker
+            .sessions
+            .iter()
+            .position(|s| s.id == second.id)
+            .unwrap();
+        handle_modal_key(&mut app, KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert_ne!(app.session.id, first.id);
+        assert_ne!(app.session.id, second.id);
+        assert_eq!(app.session.config.model, "selected-model");
+        assert_eq!(app.session.config.reasoning_effort, "low");
+        for original in [first, second] {
+            assert_eq!(
+                SessionHandle::load_dir(&original.dir).unwrap().config.model,
+                original.config.model
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn busy_enter_retains_draft_and_cannot_fork_or_share_a_shell() {
+        let _guard = test_env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let mut app = TuiApp::new(session(tmp.path()));
+        app.busy = true;
+        let (events, _) = mpsc::unbounded_channel();
+        let (done, _) = mpsc::unbounded_channel();
+        for message in ["следующий вопрос", "/fork", "/model other", "!echo busy"] {
+            app.input = message.into();
+            let enter = Event::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+            handle_crossterm_event(&mut app, enter, &events, &done).await;
+            assert_eq!(app.input, message);
+        }
+        assert!(app.history.is_empty());
+        assert_eq!(list_all_sessions().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn local_shell_stays_private_and_a_cancelled_command_is_not_shared() {
+        let _guard = test_env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let session = session(tmp.path());
+        let transcript = session.dir.join("transcript.json");
+        let original = fs::read(&transcript).unwrap();
+        let result = run_inline_shell(
+            &session,
+            "echo private".into(),
+            false,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(result, ChatEntry::Tool { output, .. } if output == "private"));
+        let cancel = CancellationToken::new();
+        let job = run_inline_shell(&session, "sleep 15".into(), true, cancel.clone());
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            cancel.cancel();
+        });
+        let result = tokio::time::timeout(Duration::from_secs(3), job)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(result, ChatEntry::Notice(_)));
+        assert_eq!(fs::read(transcript).unwrap(), original);
+        assert!(session.read_journal_history().is_empty());
+    }
+
+    #[test]
+    fn git_autocomplete_preserves_utf8_and_respects_an_empty_ignored_tree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let project = tmp.path();
+        let status = StdCommand::new("git")
+            .args(["init", "-q"])
+            .current_dir(project)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        fs::write(project.join(".git/info/exclude"), "*.txt\n").unwrap();
+        fs::write(project.join("ignored.txt"), "").unwrap();
+        assert!(collect_project_files(project).is_empty());
+        fs::write(project.join("проекты с пробелами.md"), "").unwrap();
+        assert_eq!(collect_project_files(project), ["проекты с пробелами.md"]);
+    }
 }

@@ -3,6 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -54,8 +55,12 @@ pub struct UserConfig {
     pub web_theme: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub show_thinking: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub notify: Option<bool>,
+    #[serde(
+        default,
+        deserialize_with = "de_notify",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub notify: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress_updates: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -117,6 +122,17 @@ pub struct SessionConfig {
     pub max_turns: u64,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
+}
+
+fn de_notify<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<String>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(enabled) => Ok(Some(if enabled { "system" } else { "off" }.into())),
+        Value::String(mode) if matches!(mode.as_str(), "system" | "bell" | "off") => Ok(Some(mode)),
+        _ => Err(serde::de::Error::custom("expected a notification mode")),
+    }
 }
 
 fn default_provider() -> String {
@@ -431,18 +447,50 @@ pub fn ensure_dir_0700(path: &Path) -> Result<()> {
 }
 
 pub fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    if !parent.exists() {
         ensure_dir_0700(parent)?;
     }
-    let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
-    fs::write(&tmp, bytes).with_context(|| format!("failed writing {}", tmp.display()))?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        tmp.as_file()
+            .set_permissions(fs::Permissions::from_mode(0o600))?;
     }
-    fs::rename(&tmp, path).with_context(|| format!("failed renaming to {}", path.display()))?;
+    tmp.write_all(bytes)
+        .with_context(|| format!("failed writing {}", path.display()))?;
+    tmp.persist(path)
+        .with_context(|| format!("failed replacing {}", path.display()))?;
     Ok(())
+}
+
+pub(crate) fn load_settings<T: serde::de::DeserializeOwned + Default>(path: &Path) -> Result<T> {
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(T::default()),
+        Err(e) => return Err(e).with_context(|| format!("failed reading {}", path.display())),
+    };
+    serde_json::from_slice(&bytes).map_err(|e| {
+        anyhow::anyhow!(
+            "Invalid settings in {} at line {}, column {}",
+            path.display(),
+            e.line(),
+            e.column()
+        )
+    })
+}
+
+pub(crate) fn save_settings<T: Serialize + serde::de::DeserializeOwned + Default>(
+    path: &Path,
+    settings: &T,
+) -> Result<()> {
+    // A read-only view can use defaults, but never overwrite an unreadable or incompatible store.
+    load_settings::<T>(path)?;
+    write_atomic_0600(path, &serde_json::to_vec_pretty(settings)?)
 }
 
 impl UserConfig {
@@ -450,17 +498,16 @@ impl UserConfig {
         freehand_home().join("config.json")
     }
 
+    pub fn try_load() -> Result<Self> {
+        load_settings(&Self::path())
+    }
+
     pub fn load() -> Self {
-        let p = Self::path();
-        match fs::read_to_string(&p) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-            Err(_) => Self::default(),
-        }
+        Self::try_load().unwrap_or_default()
     }
 
     pub fn save(&self) -> Result<()> {
-        let bytes = serde_json::to_vec_pretty(self)?;
-        write_atomic_0600(&Self::path(), &bytes)
+        save_settings(&Self::path(), self)
     }
 
     pub fn project_value_is_trusted(v: &Value) -> Option<bool> {
@@ -494,6 +541,15 @@ impl UserConfig {
         None
     }
 
+    pub fn project_instructions_enabled(&self, cfg: &SessionConfig) -> bool {
+        let trusted = self.is_project_trusted(Path::new(&cfg.workdir));
+        let allowed = cfg
+            .extra
+            .get("project_instructions")
+            .and_then(Value::as_bool);
+        !matches!(trusted, Some(false)) && allowed.or(trusted).unwrap_or(false)
+    }
+
     pub fn set_project_trust(&mut self, cwd: &Path, trusted: bool) -> Result<()> {
         let canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
         let target = find_git_root(&canon).unwrap_or(canon);
@@ -523,6 +579,31 @@ impl UserConfig {
             .cloned()
             .unwrap_or_default();
 
+        let profile_provider = merged
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("openai-responses");
+        let profile_base = merged
+            .get("api_base")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| default_api_base_for_provider(profile_provider));
+        let changed_provider = self
+            .provider
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty() && p != profile_provider);
+        let changed_base = self.api_base.as_deref().is_some_and(|b| {
+            !b.trim().is_empty() && b.trim_end_matches('/') != profile_base.trim_end_matches('/')
+        });
+        // Never carry private connection fields from a different endpoint into flat CLI settings.
+        if changed_provider || changed_base {
+            if !changed_provider {
+                merged =
+                    Map::from_iter([("provider".into(), Value::String(profile_provider.into()))]);
+            } else {
+                merged.clear();
+            }
+        }
+
         if let Some(ref p) = self.provider {
             if !p.trim().is_empty() {
                 merged.insert("provider".into(), Value::String(p.clone()));
@@ -549,11 +630,11 @@ impl UserConfig {
             }
         }
         for &k in CONNECTION_CONFIG_KEYS {
-            if !merged.contains_key(k) {
-                if let Some(v) = self.extra.get(k) {
-                    if !v.is_null() {
-                        merged.insert(k.to_string(), v.clone());
-                    }
+            if let Some(v) = self.extra.get(k) {
+                if v.is_null() {
+                    merged.remove(k);
+                } else {
+                    merged.insert(k.to_string(), v.clone());
                 }
             }
         }
@@ -675,49 +756,98 @@ pub fn lookup_model_metadata(model: &str) -> ModelMetadata {
     }
 }
 
-pub fn lookup_model_icon_slug(model: &str) -> Option<String> {
-    let root = icons_json();
-    let lower = model.to_lowercase();
-    if let Some(rules) = root.get("rules").and_then(|r| r.as_array()) {
-        for rule in rules {
-            if let (Some(pat), Some(icon)) = (
-                rule.get("match")
-                    .or_else(|| rule.get("prefix"))
-                    .and_then(|v| v.as_str()),
-                rule.get("icon")
-                    .or_else(|| rule.get("slug"))
-                    .and_then(|v| v.as_str()),
-            ) {
-                if lower.contains(&pat.to_lowercase()) {
-                    return Some(icon.to_string());
-                }
+fn icon_brand(word: &str) -> Option<String> {
+    let icons = icons_json().get("svg")?.as_object()?;
+    let compact = word.replace('-', "");
+    for candidate in [
+        word,
+        word.trim_end_matches(|c: char| c.is_ascii_digit()),
+        &compact,
+        word.split('-').next()?,
+    ] {
+        if candidate.len() < 2 {
+            continue;
+        }
+        for brand in [candidate, candidate.strip_suffix("ai").unwrap_or("")] {
+            if brand.is_empty() {
+                continue;
+            }
+            let color = format!("{brand}-color");
+            if icons.contains_key(&color) {
+                return Some(color);
+            }
+            if icons.contains_key(brand) {
+                return Some(brand.to_string());
             }
         }
     }
-    if lower.contains("claude") || lower.contains("anthropic") {
-        Some("anthropic".into())
-    } else if lower.contains("gpt")
-        || lower.starts_with("o1")
-        || lower.starts_with("o3")
-        || lower.starts_with("o4")
-    {
-        Some("openai".into())
-    } else if lower.contains("gemini") {
-        Some("gemini".into())
-    } else if lower.contains("deepseek") {
-        Some("deepseek".into())
-    } else {
-        None
+    None
+}
+
+pub fn lookup_model_icon_slug(model: &str) -> Option<String> {
+    let root = icons_json();
+    let raw = model
+        .rsplit('/')
+        .next()?
+        .split(':')
+        .next()?
+        .to_ascii_lowercase();
+    let mut parts: Vec<_> = raw
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    while parts.last().is_some_and(|s| {
+        matches!(*s, "latest" | "preview" | "free" | "thinking" | "exp")
+            || matches!(s.len(), 4 | 8) && s.bytes().all(|c| c.is_ascii_digit())
+    }) {
+        parts.pop();
     }
+    let name = parts.join("-");
+    let mut suffix = name.as_str();
+    for (i, &word) in parts.iter().enumerate() {
+        let model_maker = root["models"].get(suffix).and_then(Value::as_str);
+        let family = root["family_of"]
+            .get(suffix)
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                (1..=3.min(parts.len() - i))
+                    .rev()
+                    .map(|n| parts[i..i + n].join("-"))
+                    .find(|f| root["families"].get(f).is_some())
+            });
+        if model_maker.is_some() || family.is_some() {
+            let family = family.as_deref().unwrap_or("");
+            if let Some(icon) = icon_brand(word)
+                .or_else(|| icon_brand(family))
+                .or_else(|| {
+                    root["families"]
+                        .get(family)
+                        .and_then(Value::as_str)
+                        .and_then(icon_brand)
+                })
+                .or_else(|| model_maker.and_then(icon_brand))
+            {
+                return Some(icon);
+            }
+        }
+        suffix = suffix.split_once('-').map_or("", |(_, tail)| tail);
+    }
+    parts.into_iter().find_map(icon_brand).or_else(|| {
+        model
+            .split('/')
+            .rev()
+            .skip(1)
+            .find_map(|hint| icon_brand(&hint.to_ascii_lowercase()))
+    })
 }
 
 pub fn lookup_model_svg(slug: &str) -> Option<String> {
-    let root = icons_json();
-    root.get("svgs")
-        .or_else(|| root.get("icons"))
-        .and_then(|m| m.get(slug))
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+    icons_json()
+        .get("svg")?
+        .get(slug)?
+        .as_str()
+        .map(str::to_owned)
 }
 
 /// Returns per-token USD rates for well-known frontier models, or user overrides.
@@ -785,5 +915,114 @@ pub fn lookup_pricing(cfg: &SessionConfig, input_tokens: u64) -> Option<TokenPri
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn python_notification_settings_keep_the_connection_on_round_trip() {
+        for (value, expected) in [
+            (json!("system"), "system"),
+            (json!("bell"), "bell"),
+            (json!("off"), "off"),
+            (json!(true), "system"),
+            (json!(false), "off"),
+        ] {
+            let config: UserConfig = serde_json::from_value(json!({
+                "notify": value, "connections": {"current": {"config": {"provider": "openai-chat"}}}
+            }))
+            .unwrap();
+            let saved = serde_json::to_value(config).unwrap();
+            assert_eq!(saved["notify"], expected);
+            assert_eq!(
+                saved["connections"]["current"]["config"]["provider"],
+                "openai-chat"
+            );
+        }
+    }
+
+    #[test]
+    fn changed_api_base_does_not_inherit_the_profile_key_or_gateway() {
+        let mut config: UserConfig = serde_json::from_value(json!({
+            "api_base": "https://new.example/v1",
+            "active_connection": "gateway",
+            "connections": {"gateway": {"config": {
+                "api_base": "https://old.example/v1",
+                "provider": "openai-chat",
+                "api_key_env": "PREVIOUS_API_KEY",
+                "gateway": {"api_base": "https://old.example/v1"},
+                "auth": "api_key"
+            }}}
+        }))
+        .unwrap();
+        let (_, merged) = config.effective_connection_config();
+        assert_eq!(merged["api_base"], "https://new.example/v1");
+        assert_eq!(merged["provider"], "openai-chat");
+        assert!(!merged.contains_key("api_key_env"));
+        assert!(!merged.contains_key("auth"));
+        assert!(!merged.contains_key("gateway"));
+
+        config.api_base = None;
+        let (_, merged) = config.effective_connection_config();
+        assert_eq!(merged["api_key_env"], "PREVIOUS_API_KEY");
+    }
+
+    #[test]
+    fn session_and_project_trust_both_honor_explicit_denials() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir
+            .path()
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let mut user = UserConfig::default();
+        let mut cfg = SessionConfig {
+            workdir: path.clone(),
+            ..Default::default()
+        };
+        assert!(!user.project_instructions_enabled(&cfg));
+        user.projects.insert(path.clone(), json!("trusted"));
+        assert!(user.project_instructions_enabled(&cfg));
+        cfg.extra
+            .insert("project_instructions".into(), json!(false));
+        assert!(!user.project_instructions_enabled(&cfg));
+        cfg.extra.insert("project_instructions".into(), json!(true));
+        user.projects.insert(path, json!("untrusted"));
+        assert!(!user.project_instructions_enabled(&cfg));
+    }
+
+    #[test]
+    fn incompatible_settings_are_never_silently_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        for raw in [r#"{"model":42}"#, r#"{"provider":"#] {
+            fs::write(&path, raw).unwrap();
+            assert!(save_settings(&path, &UserConfig::default()).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), raw);
+        }
+    }
+
+    #[test]
+    fn atomic_writes_do_not_reuse_another_writers_temporary_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("state.json");
+        let other = path.with_extension(format!("tmp.{}", std::process::id()));
+        fs::write(&other, "other writer").unwrap();
+        write_atomic_0600(&path, b"saved").unwrap();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "saved");
+        assert_eq!(fs::read_to_string(&other).unwrap(), "other writer");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
     }
 }

@@ -7,7 +7,7 @@ use freehand_core::config::{
     default_api_base_for_provider, default_model_for_provider, ensure_dir_0700, find_git_root,
     freehand_home, lookup_model_metadata, write_atomic_0600, SessionConfig, UserConfig, SERVICES,
 };
-use freehand_core::session::{list_all_sessions, SessionHandle};
+use freehand_core::session::{sessions_root, SessionHandle};
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -124,14 +124,13 @@ pub fn resolve_inside_root(
         return Err(WorkbenchApiError::bad_request("Invalid path."));
     }
     let canon_root = fs::canonicalize(base_root).unwrap_or_else(|_| base_root.to_path_buf());
-    let trimmed = raw_sub.trim();
-    if trimmed.is_empty() || trimmed == "." {
+    if raw_sub.is_empty() || raw_sub == "." {
         if must_exist && !canon_root.exists() {
             return Err(WorkbenchApiError::not_found("That path no longer exists."));
         }
         return Ok(canon_root);
     }
-    let rel_p = Path::new(trimmed.trim_start_matches('/'));
+    let rel_p = Path::new(raw_sub);
     for comp in rel_p.components() {
         if matches!(comp, std::path::Component::ParentDir) {
             return Err(WorkbenchApiError::forbidden(
@@ -165,20 +164,8 @@ pub fn resolve_inside_root(
     }
 }
 
-/// Checks if `~/.freehand/config.json` has a JSON syntax error.
 pub fn config_problem() -> Option<String> {
-    let p = UserConfig::path();
-    if !p.exists() {
-        return None;
-    }
-    match fs::read_to_string(&p) {
-        Ok(raw) => match serde_json::from_str::<Value>(&raw) {
-            Ok(Value::Object(_)) => None,
-            Ok(_) => Some("config.json must be a JSON object.".into()),
-            Err(e) => Some(format!("Invalid JSON in config.json: {e}")),
-        },
-        Err(e) => Some(format!("Could not read config.json: {e}")),
-    }
+    UserConfig::try_load().err().map(|e| e.to_string())
 }
 
 pub fn repair_config(confirm: bool) -> Result<Value, WorkbenchApiError> {
@@ -300,25 +287,25 @@ fn connection_label(conn_cfg: &Map<String, Value>) -> String {
                 .api_base
                 .trim_end_matches('/')
                 .eq_ignore_ascii_case(base)
+            && svc.api_key_env.unwrap_or("") == env
         {
-            if svc.api_key_env.unwrap_or("") == env {
-                return svc.name.to_string();
-            }
+            return svc.name.to_string();
         }
     }
     "Current connection".into()
 }
 
-fn default_env_for_provider(prov: &str) -> &'static str {
-    match prov {
-        "anthropic" => "ANTHROPIC_API_KEY",
-        "azure" => "AZURE_OPENAI_API_KEY",
-        "azure-claude" => "ANTHROPIC_FOUNDRY_API_KEY",
-        "bedrock" | "bedrock-openai" => "AWS_BEARER_TOKEN_BEDROCK",
-        "vertex" | "vertex-claude" => "GOOGLE_OAUTH_ACCESS_TOKEN",
-        "copilot" => "COPILOT_GITHUB_TOKEN",
-        _ => "OPENAI_API_KEY",
+fn credential_profile(conn_cfg: &Map<String, Value>) -> SessionConfig {
+    let mut profile = session_config_from_connection_map("current", conn_cfg);
+    if let Some(gateway) = conn_cfg
+        .get("gateway")
+        .filter(|g| g["api_base"].is_string())
+    {
+        profile.api_base = gateway["api_base"].as_str().unwrap_or_default().to_owned();
+        profile.api_key_env = gateway["api_key_env"].as_str().map(String::from);
+        profile.auth = "auto".into();
     }
+    profile
 }
 
 pub fn compute_connection_credential(conn_cfg: &Map<String, Value>) -> Value {
@@ -355,8 +342,10 @@ pub fn compute_connection_credential(conn_cfg: &Map<String, Value>) -> Value {
 
     let is_openai_official =
         prov == "openai-responses" && base.eq_ignore_ascii_case("https://api.openai.com/v1");
-    if (auth_mode == "chatgpt"
-        || (auth_mode == "auto" && is_openai_official && explicit_env.is_none()))
+    if is_openai_official
+        && !conn_cfg.contains_key("gateway")
+        && (auth_mode == "chatgpt"
+            || (auth_mode == "auto" && matches!(explicit_env, None | Some("OPENAI_API_KEY"))))
         && store.active_account().is_some()
     {
         return json!({
@@ -367,7 +356,9 @@ pub fn compute_connection_credential(conn_cfg: &Map<String, Value>) -> Value {
         });
     }
 
-    let env_var = explicit_env.unwrap_or_else(|| default_env_for_provider(prov));
+    let profile = credential_profile(conn_cfg);
+    let key = freehand_core::auth::key_env_for_config(&profile);
+    let env_var = key.as_deref().unwrap_or("");
     let in_env = !env_var.is_empty()
         && std::env::var(env_var)
             .ok()
@@ -384,6 +375,10 @@ pub fn compute_connection_credential(conn_cfg: &Map<String, Value>) -> Value {
         "environment"
     } else if in_saved {
         "saved"
+    } else if !matches!(auth_mode, "chatgpt" | "google")
+        && freehand_core::auth::local_endpoint(&profile.api_base)
+    {
+        "none"
     } else {
         ""
     };
@@ -612,9 +607,7 @@ pub fn mutate_connection(body: &Value) -> Result<Value, WorkbenchApiError> {
     }
 
     let mut check_required = false;
-    let out_cid: String;
-
-    match operation {
+    let out_cid = match operation {
         "save" => {
             let name = body
                 .get("name")
@@ -705,27 +698,23 @@ pub fn mutate_connection(body: &Value) -> Result<Value, WorkbenchApiError> {
             check_required = previous.is_none() || key.is_some() || remove_key;
 
             if key.is_some() || remove_key {
-                let env_name = clean_cfg
-                    .get("gateway")
-                    .and_then(|g| g.get("api_key_env"))
-                    .and_then(|v| v.as_str())
-                    .or_else(|| clean_cfg.get("api_key_env").and_then(|v| v.as_str()))
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| default_env_for_provider(&prov));
-                if env_name.is_empty() {
-                    return Err(WorkbenchApiError::bad_request(
-                        "Name the environment variable that holds the key for this address.",
-                    ));
-                }
-                let mut store = AuthStore::load();
+                let profile = credential_profile(&clean_cfg);
+                let env_name =
+                    freehand_core::auth::key_env_for_config(&profile).ok_or_else(|| {
+                        WorkbenchApiError::bad_request(
+                            "Name the environment variable that holds the key for this address.",
+                        )
+                    })?;
+                let mut store = AuthStore::try_load()
+                    .map_err(|e| WorkbenchApiError::conflict(e.to_string()))?;
                 if let Some(secret) = key {
-                    store
-                        .api_keys
-                        .insert(env_name.to_string(), secret.to_string());
+                    store.api_keys.insert(env_name, secret.to_string());
                 } else {
-                    store.api_keys.remove(env_name);
+                    store.api_keys.remove(&env_name);
                 }
-                let _ = store.save();
+                store
+                    .save()
+                    .map_err(|e| WorkbenchApiError::conflict(e.to_string()))?;
             }
 
             let mut profile_obj = Map::new();
@@ -748,7 +737,7 @@ pub fn mutate_connection(body: &Value) -> Result<Value, WorkbenchApiError> {
                 active_cid = cid.clone();
                 apply_connection_config_to_user(&mut user_cfg, &clean_cfg);
             }
-            out_cid = cid;
+            cid
         }
         "activate" => {
             let cid = given_cid
@@ -775,7 +764,7 @@ pub fn mutate_connection(body: &Value) -> Result<Value, WorkbenchApiError> {
             }
             active_cid = cid.clone();
             apply_connection_config_to_user(&mut user_cfg, &conn_cfg);
-            out_cid = cid;
+            cid
         }
         "models" => {
             let cid = given_cid
@@ -791,7 +780,7 @@ pub fn mutate_connection(body: &Value) -> Result<Value, WorkbenchApiError> {
             } else {
                 prof.insert("models".into(), json!(models));
             }
-            out_cid = cid;
+            cid
         }
         "delete" => {
             let cid = given_cid
@@ -808,14 +797,14 @@ pub fn mutate_connection(body: &Value) -> Result<Value, WorkbenchApiError> {
                 ));
             }
             profiles.remove(&cid);
-            out_cid = cid;
+            cid
         }
         _ => {
             return Err(WorkbenchApiError::bad_request(
                 "Unknown connection operation.",
             ));
         }
-    }
+    };
 
     user_cfg.active_connection = Some(active_cid);
     user_cfg.connections = profiles;
@@ -872,20 +861,21 @@ pub fn compute_models_scope(
 
 const MODELS_CACHE_TTL: Duration = Duration::from_secs(600);
 
-fn live_models_cache() -> &'static Mutex<HashMap<String, (Instant, Vec<String>)>> {
-    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<String>)>>> = OnceLock::new();
+type LiveModels = Mutex<HashMap<String, (Instant, Vec<String>)>>;
+type ModelUpdate = (
+    String,
+    Option<String>,
+    Option<u64>,
+    Option<String>,
+    Option<Value>,
+);
+
+fn live_models_cache() -> &'static LiveModels {
+    static CACHE: OnceLock<LiveModels> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn merge_discovered_models_into_disk_cache(
-    entries: &[(
-        String,
-        Option<String>,
-        Option<u64>,
-        Option<String>,
-        Option<Value>,
-    )],
-) {
+fn merge_discovered_models_into_disk_cache(entries: &[ModelUpdate]) {
     if entries.is_empty() {
         return;
     }
@@ -997,8 +987,10 @@ async fn try_fetch_live_models(cfg: &SessionConfig) -> Option<Vec<String>> {
     let resolved = resolve_credential(&target_cfg).await.ok();
     let token = resolved.as_ref().map(|c| c.token.as_str()).unwrap_or("");
 
-    let can_fetch =
-        !token.is_empty() || target_cfg.provider == "openai-chat" || target_cfg.auth == "none";
+    let can_fetch = !token.is_empty()
+        || freehand_core::auth::local_endpoint(&target_cfg.api_base)
+        || target_cfg.provider == "openai-chat"
+        || target_cfg.auth == "none";
     if !can_fetch {
         return None;
     }
@@ -1735,7 +1727,7 @@ pub fn save_as_or_promote(
         p
     };
 
-    if dest.exists() {
+    if fs::symlink_metadata(&dest).is_ok() {
         return Err(WorkbenchApiError::conflict(
             "The destination already exists. Choose a new name; nothing was overwritten.",
         ));
@@ -1780,10 +1772,37 @@ pub fn save_as_or_promote(
                 "Confirm moving the files; the old conversation stays in place.",
             ));
         }
-        copy_tree_preserving_symlinks(&canon_workdir, &resolved_dest)?;
-        let _ = fs::remove_dir_all(&canon_workdir);
-        let _ = fs::create_dir_all(&canon_workdir);
-        register_project_in_config(&resolved_dest);
+        let workspace_root = fs::canonicalize(freehand_home().join("workspaces")).ok();
+        if canon_workdir.parent() != workspace_root.as_deref()
+            || canon_workdir.join(".git").is_file()
+        {
+            return Err(WorkbenchApiError::conflict(
+                "Only standalone workspaces can be moved. Copy this folder instead.",
+            ));
+        }
+        let owners = workspace_owners()?;
+        let refs = owners
+            .get(&canon_workdir)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        if refs.len() != 1 || refs[0]["trash"] != false || refs[0]["id"] != body["session"] {
+            return Err(WorkbenchApiError::conflict(
+                "Another conversation or a Trash entry may use these files. Copy the workspace instead.",
+            ));
+        }
+        // Moving the directory intact also preserves .git and never deletes an incomplete cross-volume copy.
+        fs::rename(&canon_workdir, &resolved_dest).map_err(|e| {
+            WorkbenchApiError::conflict(format!(
+                "Could not move workspace. Try copying it instead: {e}"
+            ))
+        })?;
+        ensure_dir_0700(&canon_workdir).map_err(|e| {
+            WorkbenchApiError::conflict(format!(
+                "Files moved to {}, but the empty workspace could not be recreated: {e}",
+                resolved_dest.display()
+            ))
+        })?;
+        register_project_in_config(&resolved_dest)?;
         return Ok(json!({
             "path": resolved_dest.to_string_lossy(),
             "needs_trust": true,
@@ -1794,12 +1813,11 @@ pub fn save_as_or_promote(
     if source.is_dir() {
         copy_tree_preserving_symlinks(&source, &resolved_dest)?;
     } else {
-        fs::copy(&source, &resolved_dest)
-            .map_err(|e| WorkbenchApiError::conflict(format!("Could not copy file: {e}")))?;
+        copy_new_file(&source, &resolved_dest)?;
     }
 
     if is_promote {
-        register_project_in_config(&resolved_dest);
+        register_project_in_config(&resolved_dest)?;
         Ok(json!({
             "path": resolved_dest.to_string_lossy(),
             "needs_trust": true,
@@ -1812,42 +1830,63 @@ pub fn save_as_or_promote(
     }
 }
 
+fn copy_error(e: std::io::Error) -> WorkbenchApiError {
+    WorkbenchApiError::conflict(format!("Could not complete the copy: {e}"))
+}
+
+fn copy_new_file(src: &Path, dst: &Path) -> Result<(), WorkbenchApiError> {
+    let meta = fs::symlink_metadata(src).map_err(copy_error)?;
+    if !meta.is_file() {
+        return Err(WorkbenchApiError::conflict(format!(
+            "Cannot copy special file {}",
+            src.display()
+        )));
+    }
+    let mut input = fs::File::open(src).map_err(copy_error)?;
+    let mut output = fs::File::create_new(dst).map_err(copy_error)?;
+    std::io::copy(&mut input, &mut output).map_err(copy_error)?;
+    output
+        .set_permissions(meta.permissions())
+        .map_err(copy_error)
+}
+
 fn copy_tree_preserving_symlinks(src: &Path, dst: &Path) -> Result<(), WorkbenchApiError> {
-    fs::create_dir_all(dst)
-        .map_err(|e| WorkbenchApiError::conflict(format!("Could not create folder: {e}")))?;
-    let entries = fs::read_dir(src)
-        .map_err(|e| WorkbenchApiError::conflict(format!("Could not read folder: {e}")))?;
-    for entry in entries.flatten() {
+    fs::create_dir(dst).map_err(copy_error)?;
+    for entry in fs::read_dir(src).map_err(copy_error)? {
+        let entry = entry.map_err(copy_error)?;
         let name = entry.file_name();
         if name == ".git" {
             continue;
         }
         let s_path = entry.path();
         let d_path = dst.join(&name);
-        let Ok(meta) = fs::symlink_metadata(&s_path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() {
+        let meta = entry.file_type().map_err(copy_error)?;
+        if meta.is_symlink() {
             #[cfg(unix)]
-            if let Ok(link_target) = fs::read_link(&s_path) {
-                let _ = std::os::unix::fs::symlink(link_target, &d_path);
-            }
+            std::os::unix::fs::symlink(fs::read_link(&s_path).map_err(copy_error)?, &d_path)
+                .map_err(copy_error)?;
+            #[cfg(not(unix))]
+            return Err(WorkbenchApiError::conflict(
+                "Could not preserve a symbolic link.",
+            ));
         } else if meta.is_dir() {
             copy_tree_preserving_symlinks(&s_path, &d_path)?;
-        } else if meta.is_file() {
-            fs::copy(&s_path, &d_path)
-                .map_err(|e| WorkbenchApiError::conflict(format!("Could not copy file: {e}")))?;
+        } else {
+            copy_new_file(&s_path, &d_path)?;
         }
     }
     Ok(())
 }
 
-fn register_project_in_config(path: &Path) {
-    let mut cfg = UserConfig::load();
-    cfg.projects
-        .entry(path.to_string_lossy().to_string())
-        .or_insert_with(|| Value::String("trusted".into()));
-    let _ = cfg.save();
+fn register_project_in_config(path: &Path) -> Result<(), WorkbenchApiError> {
+    UserConfig::try_load()
+        .and_then(|mut cfg| {
+            cfg.projects
+                .entry(path.to_string_lossy().to_string())
+                .or_insert(Value::Null);
+            cfg.save()
+        })
+        .map_err(|e| WorkbenchApiError::conflict(format!("Could not list {}: {e}", path.display())))
 }
 
 pub fn open_in_editor(workdir: &Path, body: &Value) -> Result<Value, WorkbenchApiError> {
@@ -1919,9 +1958,49 @@ pub fn open_in_editor(workdir: &Path, body: &Value) -> Result<Value, WorkbenchAp
     )))
 }
 
-pub fn list_workspaces() -> Value {
+fn workspace_owners() -> Result<HashMap<PathBuf, Vec<Value>>, WorkbenchApiError> {
+    let mut owners: HashMap<PathBuf, Vec<Value>> = HashMap::new();
+    let home = freehand_home();
+    let failed =
+        |e| WorkbenchApiError::conflict(format!("Could not check workspace ownership: {e}"));
+    for (root, trash) in [(sessions_root(), false), (home.join("trash"), true)] {
+        if !root.try_exists().map_err(failed)? {
+            continue;
+        }
+        for entry in fs::read_dir(root).map_err(failed)? {
+            let entry = entry.map_err(failed)?;
+            if !entry.file_type().map_err(failed)?.is_dir() {
+                continue;
+            }
+            let dir = entry.path();
+            let id = entry.file_name().to_string_lossy().to_string();
+            let record = SessionHandle::load_dir(&dir).ok();
+            let mut locations = HashSet::from([home.join("workspaces").join(&id)]);
+            if let Some(s) = &record {
+                locations.insert(PathBuf::from(&s.config.workdir));
+                if let Some(path) = &s.record.cwd {
+                    locations.insert(PathBuf::from(path));
+                }
+            }
+            let mut visited = HashSet::new();
+            for path in locations {
+                let Ok(path) = fs::canonicalize(path) else {
+                    continue;
+                };
+                if visited.insert(path.clone()) {
+                    owners.entry(path).or_default().push(json!({
+                        "id": id, "title": record.as_ref().map(|s| &s.record.title), "trash": trash
+                    }));
+                }
+            }
+        }
+    }
+    Ok(owners)
+}
+
+pub fn list_workspaces() -> Result<Value, WorkbenchApiError> {
     let ws_root = freehand_home().join("workspaces");
-    let all = list_all_sessions();
+    let mut owners = workspace_owners()?;
     let mut rows = Vec::new();
     if let Ok(entries) = fs::read_dir(&ws_root) {
         let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
@@ -1935,17 +2014,7 @@ pub fn list_workspaces() -> Value {
             }
             let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
             let (bytes, files) = walk_dir_stats(&canon);
-            let owners: Vec<Value> = all
-                .iter()
-                .filter(|s| Path::new(&s.config.workdir) == canon)
-                .map(|s| {
-                    json!({
-                        "id": s.id,
-                        "title": s.record.title,
-                        "trash": false,
-                    })
-                })
-                .collect();
+            let refs = owners.remove(&canon).unwrap_or_default();
             let id = p
                 .file_name()
                 .map(|n| n.to_string_lossy().to_string())
@@ -1955,15 +2024,15 @@ pub fn list_workspaces() -> Value {
                 "path": p.to_string_lossy(),
                 "bytes": bytes,
                 "files": files,
-                "partial": false,
-                "owners": owners,
+                "partial": files >= 50_000,
+                "owners": refs,
             }));
         }
     }
-    json!({
+    Ok(json!({
         "items": rows,
         "free": disk_free_bytes(&freehand_home()),
-    })
+    }))
 }
 
 pub fn cleanup_workspace(body: &Value) -> Result<Value, WorkbenchApiError> {
@@ -1978,16 +2047,15 @@ pub fn cleanup_workspace(body: &Value) -> Result<Value, WorkbenchApiError> {
         ));
     }
     let target = freehand_home().join("workspaces").join(id);
-    if !target.is_dir() {
+    if !target.is_dir() || target.is_symlink() {
         return Err(WorkbenchApiError::not_found("Workspace not found."));
     }
-    let canon = fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
-    for s in list_all_sessions() {
-        if Path::new(&s.config.workdir) == canon {
-            return Err(WorkbenchApiError::conflict(
-                "This workspace is still owned by a session. Remove it first.",
-            ));
-        }
+    let canon =
+        fs::canonicalize(&target).map_err(|e| WorkbenchApiError::conflict(e.to_string()))?;
+    if workspace_owners()?.contains_key(&canon) {
+        return Err(WorkbenchApiError::conflict(
+            "This workspace is still owned by a session, including Trash. Restore or remove it first.",
+        ));
     }
     fs::remove_dir_all(&target)
         .map_err(|e| WorkbenchApiError::conflict(format!("Could not remove workspace: {e}")))?;
@@ -2269,16 +2337,69 @@ fn has_executable_in_path(bin: &str) -> bool {
         .unwrap_or(false)
 }
 
+fn git_status_rows(root: &Path) -> Vec<Value> {
+    let output = run_git_str(
+        root,
+        &[
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "--ignore-submodules=dirty",
+        ],
+    );
+    let mut fields = output.split_terminator('\0');
+    let mut rows = Vec::new();
+    while let Some(row) = fields.next() {
+        let Some(path) = row.get(3..) else { continue };
+        let index = row.as_bytes()[0] as char;
+        let worktree = row.as_bytes()[1] as char;
+        let from = if matches!(index, 'R' | 'C') || matches!(worktree, 'R' | 'C') {
+            fields.next()
+        } else {
+            None
+        };
+        rows.push(json!({ "index": index, "worktree": worktree, "path": path, "from": from }));
+    }
+    rows
+}
+
+fn git_entry(root: &Path, path: &str) -> Result<PathBuf, WorkbenchApiError> {
+    let p = Path::new(path);
+    if path.is_empty()
+        || path.chars().any(|c| c.is_control())
+        || p.components()
+            .any(|c| !matches!(c, std::path::Component::Normal(_)))
+    {
+        return Err(WorkbenchApiError::forbidden(
+            "Select a path inside the repository.",
+        ));
+    }
+    let full = root.join(p);
+    for parent in full.ancestors().skip(1).take_while(|p| *p != root) {
+        if parent.is_symlink() {
+            return Err(WorkbenchApiError::forbidden(
+                "Git does not traverse symbolic links.",
+            ));
+        }
+    }
+    Ok(full)
+}
+
+fn truncate_patch(patch: &mut String) -> bool {
+    if let Some((end, _)) = patch.char_indices().nth(400_000) {
+        patch.truncate(end);
+        true
+    } else {
+        false
+    }
+}
+
 pub fn git_summary_json(cwd: &Path) -> Value {
     let Some(root) = find_git_root(cwd) else {
         return json!({ "repo": false });
     };
     let branch = git_branch_for_dir(&root);
-    let status_out = run_git_str(&root, &["status", "--porcelain"]);
-    let changed: Vec<String> = status_out
-        .lines()
-        .filter_map(|l| l.get(3..).map(|s| s.trim().to_string()))
-        .collect();
+    let changed = git_status_rows(&root);
     let branches: Vec<String> = run_git_str(
         &root,
         &[
@@ -2350,13 +2471,9 @@ pub fn git_summary_json(cwd: &Path) -> Value {
     } else {
         None
     };
-    let push_to = if !upstream.is_empty() {
-        upstream.clone()
-    } else if !remote.is_empty() && !branch.is_empty() {
-        format!("{remote}/{branch}")
-    } else {
-        String::new()
-    };
+    let push_to = push_target(&root, &branch, &remotes, &upstream, None)
+        .map(|(remote, into, _)| format!("{remote}/{into}"))
+        .unwrap_or_default();
 
     let gh_installed = has_executable_in_path("gh");
     let on_default = !default_br.is_empty() && branch == default_br;
@@ -2389,7 +2506,7 @@ pub fn git_summary_json(cwd: &Path) -> Value {
         json!({ "label": "Up to date", "action": null, "hint": "Nothing to commit or push." })
     };
 
-    let changed_preview: Vec<String> = changed.iter().take(20).cloned().collect();
+    let changed_preview: Vec<&Value> = changed.iter().take(20).map(|row| &row["path"]).collect();
     json!({
         "repo": true,
         "root": root.to_string_lossy(),
@@ -2438,27 +2555,7 @@ pub fn git_detailed_json(cwd: &Path) -> Value {
     .map(|s| s.trim().to_string())
     .filter(|s| !s.is_empty())
     .collect();
-    let status_out = run_git_str(&root, &["status", "--porcelain"]);
-    let mut files = Vec::new();
-    for line in status_out.lines() {
-        if line.len() >= 3 {
-            let idx_ch = line.chars().next().unwrap_or(' ').to_string();
-            let wt_ch = line.chars().nth(1).unwrap_or(' ').to_string();
-            let raw_p = line[3..].trim();
-            let (from_p, to_p) = if let Some((old, new)) = raw_p.split_once(" -> ") {
-                (Some(old.to_string()), new.to_string())
-            } else {
-                (None, raw_p.to_string())
-            };
-            files.push(json!({
-                "index": idx_ch,
-                "worktree": wt_ch,
-                "path": to_p,
-                "from": from_p,
-            }));
-        }
-    }
-
+    let files = git_status_rows(&root);
     let log = if !branches.is_empty() {
         run_git_str(&root, &["log", "-30", "--format=%h\t%an\t%ar\t%s"])
     } else {
@@ -2521,6 +2618,9 @@ pub fn git_detailed_json(cwd: &Path) -> Value {
         (0, 0)
     };
 
+    let push_to = push_target(&root, &branch, &remotes, &upstream, None)
+        .map(|(remote, into, _)| format!("{remote}/{into}"))
+        .unwrap_or_default();
     json!({
         "root": root.to_string_lossy(),
         "branch": branch,
@@ -2531,7 +2631,7 @@ pub fn git_detailed_json(cwd: &Path) -> Value {
         "ahead": ahead,
         "behind": behind,
         "worktrees": worktrees,
-        "push_to": upstream,
+        "push_to": push_to,
         "remotes": remotes,
         "stashes": stashes,
     })
@@ -2558,52 +2658,59 @@ pub fn git_commit_patch_json(cwd: &Path, commit: &str) -> Result<Value, Workbenc
         ],
     )
     .map_err(|e| WorkbenchApiError::conflict(e.to_string()))?;
-    let mut cut = false;
-    if patch.len() > 400_000 {
-        patch.truncate(400_000);
-        cut = true;
-    }
+    let cut = truncate_patch(&mut patch);
     Ok(json!({ "patch": patch, "cut": cut }))
 }
 
-pub fn git_diff_file_json(cwd: &Path, path: &str, staged: bool, untracked: bool) -> Value {
-    let Some(root) = find_git_root(cwd) else {
-        return json!({ "patch": "", "cut": false, "path": path });
-    };
+pub fn git_diff_file_json(
+    cwd: &Path,
+    path: &str,
+    staged: bool,
+    untracked: bool,
+) -> Result<Value, WorkbenchApiError> {
+    let root = find_git_root(cwd)
+        .ok_or_else(|| WorkbenchApiError::bad_request("Not a Git repository."))?;
+    let file = git_entry(&root, path)?;
     let mut patch = if untracked {
-        match fs::read_to_string(root.join(path)) {
-            Ok(txt) => txt
-                .lines()
-                .map(|l| format!("+{l}"))
-                .collect::<Vec<_>>()
-                .join("\n"),
-            Err(_) => String::new(),
+        let meta = fs::symlink_metadata(&file)
+            .map_err(|_| WorkbenchApiError::not_found("That path no longer exists."))?;
+        if meta.is_symlink() {
+            let target =
+                fs::read_link(&file).map_err(|e| WorkbenchApiError::conflict(e.to_string()))?;
+            format!("+{}", target.display())
+        } else if !meta.is_file() || meta.len() > 1_000_000 {
+            return Err(WorkbenchApiError::bad_request(
+                "Select a file of at most 1 MB.",
+            ));
+        } else {
+            match fs::read_to_string(&file) {
+                Ok(txt) => txt
+                    .lines()
+                    .map(|l| format!("+{l}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
+                    "Binary file. Open the file preview.".into()
+                }
+                Err(e) => return Err(WorkbenchApiError::conflict(e.to_string())),
+            }
         }
-    } else if staged {
-        run_git_str(
-            &root,
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--no-color",
-                "--cached",
-                "--",
-                path,
-            ],
-        )
     } else {
-        run_git_str(&root, &["diff", "--no-ext-diff", "--no-color", "--", path])
+        let mut args = vec![
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            "--ignore-submodules=dirty",
+        ];
+        if staged {
+            args.push("--cached");
+        }
+        args.extend(["--", path]);
+        run_git_str(&root, &args)
     };
-    let mut cut = false;
-    if patch.len() > 400_000 {
-        patch.truncate(400_000);
-        cut = true;
-    }
-    json!({
-        "patch": patch,
-        "cut": cut,
-        "path": path,
-    })
+    let cut = truncate_patch(&mut patch);
+    Ok(json!({ "patch": patch, "cut": cut, "path": path }))
 }
 
 pub fn create_new_worktree(cwd: &Path, branch: &str, base: &str) -> anyhow::Result<PathBuf> {
@@ -2657,61 +2764,91 @@ pub fn create_new_worktree(cwd: &Path, branch: &str, base: &str) -> anyhow::Resu
         args.push(base_trimmed);
     }
     run_git_checked(&root, &args)?;
-    register_project_in_config(&target);
+    register_project_in_config(&target)?;
     Ok(fs::canonicalize(&target).unwrap_or(target))
 }
 
-fn push_current_branch(root: &Path, upstream_override: Option<&str>) -> anyhow::Result<String> {
+fn push_target(
+    root: &Path,
+    branch: &str,
+    remotes: &[String],
+    upstream: &str,
+    requested: Option<&str>,
+) -> Option<(String, String, bool)> {
+    if branch.is_empty() || branch.starts_with('-') {
+        return None;
+    }
+    let track = upstream.is_empty() || requested.is_some();
+    let (remote, into) = if track {
+        let remote = requested
+            .or_else(|| remotes.iter().find(|r| *r == "origin").map(String::as_str))
+            .or_else(|| remotes.first().map(String::as_str))?;
+        (remote.to_string(), branch.to_string())
+    } else {
+        let get = |key: &str| {
+            run_git_str(root, &["config", "--get", key])
+                .trim()
+                .to_owned()
+        };
+        let base = get(&format!("branch.{branch}.remote"));
+        if base.is_empty() || base == "." {
+            return None;
+        }
+        let mut remote = get(&format!("branch.{branch}.pushRemote"));
+        if remote.is_empty() {
+            remote = get("remote.pushDefault");
+        }
+        if remote.is_empty() {
+            remote = base.clone();
+        }
+        let into = if remote == base {
+            get(&format!("branch.{branch}.merge"))
+                .strip_prefix("refs/heads/")?
+                .to_owned()
+        } else {
+            branch.to_string()
+        };
+        (remote, into)
+    };
+    if remote.starts_with('-') || into.starts_with('-') || !remotes.contains(&remote) {
+        return None;
+    }
+    Some((remote, into, track))
+}
+
+fn push_current_branch(root: &Path, body: &Value) -> anyhow::Result<String> {
     let branch = git_branch_for_dir(root);
-    if branch.is_empty() {
-        anyhow::bail!("Switch to a branch before pushing.");
-    }
-    let remotes: Vec<String> = run_git_str(root, &["remote"])
+    let remotes = run_git_str(root, &["remote"])
         .lines()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if remotes.is_empty() {
-        anyhow::bail!("Add a remote in the Git panel before pushing.");
-    }
-    let cur_upstream = run_git_str(
+        .map(String::from)
+        .collect::<Vec<_>>();
+    let upstream = run_git_str(
         root,
         &["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
-    )
-    .trim()
-    .to_string();
-
-    let (remote, set_upstream) = if let Some(ov) = upstream_override.filter(|s| !s.is_empty()) {
-        if !remotes.iter().any(|r| r == ov) {
-            anyhow::bail!("Choose a configured remote.");
+    );
+    let requested = body["upstream"].as_str().filter(|s| !s.is_empty());
+    let (remote, into, track) = push_target(root, &branch, &remotes, upstream.trim(), requested)
+        .ok_or_else(|| {
+            anyhow::anyhow!("Choose a branch and a configured remote before pushing.")
+        })?;
+    if let Some(expected) = body.get("expect") {
+        if expected != &format!("{remote}/{into}") {
+            anyhow::bail!("The push target changed after confirmation. Nothing was pushed.");
         }
-        (ov.to_string(), true)
-    } else if !cur_upstream.is_empty() {
-        let r = cur_upstream.split('/').next().unwrap_or("origin");
-        (r.to_string(), false)
-    } else if remotes.iter().any(|r| r == "origin") {
-        ("origin".to_string(), true)
-    } else {
-        (remotes[0].clone(), true)
-    };
-
-    let refspec = format!("refs/heads/{branch}:refs/heads/{branch}");
-    if set_upstream {
-        run_git_checked(
-            root,
-            &[
-                "-c",
-                "protocol.ext.allow=never",
-                "push",
-                "--set-upstream",
-                "--",
-                &remote,
-                &refspec,
-            ],
-        )
-    } else {
-        run_git_checked(root, &["-c", "protocol.ext.allow=never", "push"])
     }
+    run_git_checked(root, &["check-ref-format", &format!("refs/heads/{into}")])?;
+    let refspec = format!("refs/heads/{branch}:refs/heads/{into}");
+    let mut args = vec![
+        "-c",
+        "protocol.ext.allow=never",
+        "push",
+        "--receive-pack=git-receive-pack",
+    ];
+    if track {
+        args.push("--set-upstream");
+    }
+    args.extend(["--", &remote, &refspec]);
+    run_git_checked(root, &args)
 }
 
 pub fn execute_git_action(cwd: &Path, body: &Value) -> anyhow::Result<Value> {
@@ -2719,76 +2856,48 @@ pub fn execute_git_action(cwd: &Path, body: &Value) -> anyhow::Result<Value> {
         anyhow::bail!("not a git repository");
     };
     let action = body.get("action").and_then(|a| a.as_str()).unwrap_or("");
-    let paths: Vec<String> = body
-        .get("paths")
-        .and_then(|p| p.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
-
-    for p in &paths {
-        if p.starts_with('-') || p.contains("..") || p.chars().any(|c| (c as u32) < 32) {
-            anyhow::bail!("Invalid file path '{p}'.");
-        }
+    if matches!(
+        action,
+        "discard"
+            | "push"
+            | "push-auto"
+            | "pull"
+            | "fetch"
+            | "commit-push"
+            | "create-pr"
+            | "merge-back"
+            | "remote-add"
+            | "remote-remove"
+            | "worktree-remove"
+            | "branch-delete"
+    ) && body["confirm"] != true
+    {
+        anyhow::bail!("Confirm this Git action first.");
     }
 
     match action {
-        "stage" => {
-            let out = if paths.is_empty() {
-                run_git_checked(&root, &["add", "-A"])?
-            } else {
-                let mut args = vec!["add", "--"];
-                let refs: Vec<&str> = paths.iter().map(|s| s.as_str()).collect();
-                args.extend(refs);
-                run_git_checked(&root, &args)?
-            };
-            Ok(json!({ "output": out }))
-        }
-        "unstage" => {
-            let out = if paths.is_empty() {
-                run_git_checked(&root, &["reset"])?
-            } else {
-                let has_head = run_git_checked(&root, &["rev-parse", "--verify", "HEAD"]).is_ok();
-                let refs: Vec<&str> = paths.iter().map(|s| s.as_str()).collect();
-                if has_head {
-                    let mut args = vec!["restore", "--staged", "--"];
-                    args.extend(refs);
-                    run_git_checked(&root, &args)?
-                } else {
-                    let mut args = vec!["rm", "--cached", "--"];
-                    args.extend(refs);
-                    run_git_checked(&root, &args)?
+        "stage" | "unstage" | "discard" => {
+            let paths = body["paths"]
+                .as_array()
+                .filter(|paths| !paths.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("Select at least one file."))?;
+            let mut args = match action {
+                "stage" => vec!["add", "--"],
+                "discard" => vec!["restore", "--worktree", "--"],
+                _ if run_git_checked(&root, &["rev-parse", "--verify", "HEAD"]).is_ok() => {
+                    vec!["restore", "--staged", "--"]
                 }
+                _ => vec!["rm", "--cached", "--"],
             };
-            Ok(json!({ "output": out }))
-        }
-        "discard" => {
-            if paths.is_empty() {
-                anyhow::bail!("Select at least one file.");
+            for raw in paths {
+                let path = raw
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("Invalid file path."))?;
+                git_entry(&root, path)?;
+                args.push(path);
             }
-            let refs: Vec<&str> = paths.iter().map(|s| s.as_str()).collect();
-            let mut tracked = Vec::new();
-            for p in &refs {
-                let ls = run_git_str(&root, &["ls-files", "--", p]);
-                if !ls.trim().is_empty() {
-                    tracked.push(*p);
-                } else {
-                    let full = root.join(p);
-                    if full.is_file() {
-                        let _ = fs::remove_file(full);
-                    }
-                }
-            }
-            let out = if !tracked.is_empty() {
-                let mut args = vec!["checkout", "--"];
-                args.extend(tracked);
-                run_git_checked(&root, &args)?
-            } else {
-                String::new()
-            };
+            args.insert(0, "--literal-pathspecs");
+            let out = run_git_checked(&root, &args)?;
             Ok(json!({ "output": out }))
         }
         "commit" => {
@@ -2818,13 +2927,12 @@ pub fn execute_git_action(cwd: &Path, body: &Value) -> anyhow::Result<Value> {
                 .ok_or_else(|| anyhow::anyhow!("Write a commit message."))?;
             run_git_checked(&root, &["add", "--all"])?;
             let mut out = run_git_checked(&root, &["commit", "-m", msg])?;
-            let push_out =
-                push_current_branch(&root, body.get("upstream").and_then(|v| v.as_str()))?;
+            let push_out = push_current_branch(&root, body)?;
             out.push_str(&push_out);
             Ok(json!({ "output": out }))
         }
         "push" | "push-auto" => {
-            let out = push_current_branch(&root, body.get("upstream").and_then(|v| v.as_str()))?;
+            let out = push_current_branch(&root, body)?;
             Ok(json!({ "output": out }))
         }
         "pull" => {
@@ -2963,7 +3071,7 @@ pub fn execute_git_action(cwd: &Path, body: &Value) -> anyhow::Result<Value> {
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
             if upstream.is_empty() || ahead > 0 {
-                let _ = push_current_branch(&root, None)?;
+                let _ = push_current_branch(&root, body)?;
             }
 
             let title = body
@@ -3080,7 +3188,14 @@ fn run_git_str(cwd: &Path, args: &[&str]) -> String {
         }
     }
     cmd.env("GIT_TERMINAL_PROMPT", "0")
-        .args(["--no-optional-locks", "-c", "log.showSignature=false"])
+        .env("GIT_LITERAL_PATHSPECS", "1")
+        .args([
+            "--no-optional-locks",
+            "-c",
+            "log.showSignature=false",
+            "-c",
+            "core.fsmonitor=false",
+        ])
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -3100,12 +3215,7 @@ fn run_git_checked(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
     }
     let out = cmd
         .env("GIT_TERMINAL_PROMPT", "0")
-        .args([
-            "-c",
-            "credential.interactive=false",
-            "-c",
-            "commit.gpgsign=false",
-        ])
+        .args(["-c", "credential.interactive=false"])
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())
@@ -3128,6 +3238,10 @@ pub fn load_trashed_sessions() -> Vec<Value> {
     let mut items = Vec::new();
     if let Ok(rd) = fs::read_dir(freehand_home().join("trash")) {
         for e in rd.flatten() {
+            if !e.file_type().is_ok_and(|t| t.is_dir()) || !e.path().join("session.json").is_file()
+            {
+                continue;
+            }
             if let Ok(h) = SessionHandle::load_dir(&e.path()) {
                 items.push(json!({
                     "id": h.id,

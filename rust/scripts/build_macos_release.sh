@@ -55,8 +55,8 @@ cat > "$PKG_SCRIPTS/postinstall" <<'POSTINSTALL'
 #!/bin/sh
 if [ -d "/Applications/Freehand.app" ]; then
   /usr/bin/xattr -cr "/Applications/Freehand.app" 2>/dev/null || true
-  if [ -d "/usr/local/bin" ] && [ -w "/usr/local/bin" ]; then
-    ln -sf "/Applications/Freehand.app/Contents/MacOS/freehand" "/usr/local/bin/freehand-rs" 2>/dev/null || true
+  if [ -d "/usr/local/bin" ] && [ -w "/usr/local/bin" ] && [ ! -e "/usr/local/bin/freehand-rs" ]; then
+    ln -s "/Applications/Freehand.app/Contents/MacOS/freehand" "/usr/local/bin/freehand-rs" 2>/dev/null || true
   fi
 fi
 exit 0

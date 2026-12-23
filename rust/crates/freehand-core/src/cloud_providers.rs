@@ -1,4 +1,4 @@
-use crate::auth::{AuthStore, ResolvedCredential};
+use crate::auth::{AuthStore, CredentialSource, ResolvedCredential};
 use crate::config::SessionConfig;
 use crate::providers::{
     build_anthropic_payload, build_openai_chat_payload, build_openai_responses_payload,
@@ -373,6 +373,7 @@ fn aws_uri_encode(input: &str, encode_slash: bool) -> String {
 
 /// Computes AWS Signature Version 4 (`AWS4-HMAC-SHA256`) headers for an HTTP request.
 /// Returns a sorted map of headers to attach (`Authorization`, `x-amz-date`, `x-amz-content-sha256`, and optional `x-amz-security-token`).
+#[allow(clippy::too_many_arguments)]
 pub fn sign_aws_sigv4_headers(
     method: &str,
     full_url: &str,
@@ -496,9 +497,7 @@ pub async fn call_bedrock_openai(
 ) -> std::result::Result<ProviderTurnOutput, ProviderError> {
     let region = resolve_bedrock_region(cfg);
     let base = expand_bedrock_api_base(cfg);
-    let url = if base.ends_with("/openai/v1") {
-        format!("{base}/chat/completions")
-    } else if base.ends_with("/v1") {
+    let url = if base.ends_with("/v1") {
         format!("{base}/chat/completions")
     } else {
         format!("{base}/openai/v1/chat/completions")
@@ -515,7 +514,9 @@ pub async fn call_bedrock_openai(
 
     if !cred.token.is_empty() {
         req = req.bearer_auth(&cred.token);
-    } else if let Some(aws_creds) = AwsSigV4Credentials::from_env_or_profile() {
+    } else if matches!(cred.source, CredentialSource::CloudAuth { .. }) {
+        let aws_creds = AwsSigV4Credentials::from_env_or_profile()
+            .ok_or_else(|| ProviderError::Transport("AWS credentials unavailable".into()))?;
         let sig_headers = sign_aws_sigv4_headers(
             "POST",
             &url,
@@ -597,7 +598,9 @@ pub async fn call_bedrock_anthropic(
         req = req
             .bearer_auth(&cred.token)
             .header("anthropic-version", "2023-06-01");
-    } else if let Some(aws_creds) = AwsSigV4Credentials::from_env_or_profile() {
+    } else if matches!(cred.source, CredentialSource::CloudAuth { .. }) {
+        let aws_creds = AwsSigV4Credentials::from_env_or_profile()
+            .ok_or_else(|| ProviderError::Transport("AWS credentials unavailable".into()))?;
         let sig_headers = sign_aws_sigv4_headers(
             "POST",
             &url,

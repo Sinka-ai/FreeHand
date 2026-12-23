@@ -9,7 +9,9 @@ use crate::compaction::{
 use crate::config::{lookup_pricing, UserConfig};
 use crate::hooks::{run_post_bash_hooks, run_pre_bash_hooks, run_turn_end_hooks};
 use crate::prompt::{build_context_block, render_runtime_prompt};
-use crate::providers::{call_provider_with_options, ProviderError, StreamDelta, TokenUsage};
+use crate::providers::{
+    call_provider_with_options, ProviderError, StreamDelta, TokenUsage, ToolCallRequest,
+};
 use crate::session::SessionHandle;
 use crate::snapshots::{ChangedFileInfo, SnapshotManager};
 use crate::transcript::{TranscriptEditOutcome, TranscriptManager};
@@ -133,6 +135,14 @@ impl Agent {
         tx
     }
 
+    pub fn take_pending_steers(&mut self) -> Vec<String> {
+        let Some(mut rx) = self.steer_rx.take() else {
+            return Vec::new();
+        };
+        rx.close();
+        std::iter::from_fn(|| rx.try_recv().ok()).collect()
+    }
+
     /// Explicitly compacts the conversation context now, archiving the full pre-compaction transcript
     /// to `<session_dir>/log/outputs/compaction-<turn:04>-<hex>.json`, summarizing older items via the model,
     /// keeping recent items intact, updating `transcript.json`, and emitting `CompactionStart` + `Compaction`.
@@ -146,6 +156,7 @@ impl Agent {
                 let _ = tx.send(ev);
             }
         };
+        let _guard = crate::session::lock_session(&self.session.dir)?;
         let mut trace = CallTrace::open_for_session_dir(&self.session.dir).ok();
         self.compact_internal(true, "manual", trace.as_mut(), &emit, cancel)
             .await
@@ -159,6 +170,7 @@ impl Agent {
         events_tx: Option<mpsc::UnboundedSender<AgentEvent>>,
         cancel: CancellationToken,
     ) -> Result<TurnResult> {
+        let _guard = crate::session::lock_session(&self.session.dir)?;
         let turn_started = Instant::now();
         let emit = |ev: AgentEvent| {
             if let Some(tx) = &events_tx {
@@ -167,7 +179,7 @@ impl Agent {
         };
 
         let mut trace = CallTrace::open_for_session_dir(&self.session.dir).ok();
-        let user_cfg = UserConfig::load();
+        let user_cfg = UserConfig::try_load()?;
 
         // 1. Check for external/user edits to transcript.json between turns
         self.process_transcript_edit(true, trace.as_mut(), &emit);
@@ -190,7 +202,7 @@ impl Agent {
             let is_fresh = self.transcript.items.is_empty();
             let wire_user_text = if is_fresh {
                 let workdir = PathBuf::from(&self.session.config.workdir);
-                let trusted = user_cfg.is_project_trusted(&workdir).unwrap_or(true);
+                let trusted = user_cfg.project_instructions_enabled(&self.session.config);
                 let ctx = build_context_block(&workdir, trusted, &user_cfg);
                 let combined = format!("{ctx}{}", input.text);
                 if !self.session.config.interactive {
@@ -201,14 +213,11 @@ impl Agent {
                 input.text.clone()
             };
 
-            let turn_idx = self
-                .session
-                .append_message_index(
-                    self.transcript.items.len(),
-                    checkpoint_commit.clone(),
-                    &input.text,
-                )
-                .unwrap_or(0);
+            let turn_idx = self.session.append_message_index(
+                self.transcript.items.len(),
+                checkpoint_commit.clone(),
+                &input.text,
+            )?;
 
             self.transcript.push_user_message(
                 &self.session.config.provider,
@@ -382,7 +391,12 @@ impl Agent {
                 Err(ProviderError::TranscriptRejected { status, body })
                     if self.transcript.edited_pending =>
                 {
-                    let _ = self.transcript.revert_to_last_good();
+                    if let Err(error) = self.transcript.revert_to_last_good() {
+                        end_status = "error".into();
+                        final_reply =
+                            format!("Could not restore the last accepted transcript: {error}");
+                        break;
+                    }
                     let short_err: String = body.chars().take(1500).collect();
                     let note = format!(
                         "[harness] the API rejected your edited transcript (HTTP {status}); \
@@ -448,6 +462,7 @@ impl Agent {
             let workdir = PathBuf::from(&self.session.config.workdir);
             for (idx, tc) in turn_out.tool_calls.iter().enumerate() {
                 if cancel.is_cancelled() {
+                    self.close_cancelled_calls(&turn_out.tool_calls[idx..]);
                     break;
                 }
 
@@ -569,13 +584,12 @@ impl Agent {
                 });
             }
 
+            self.process_transcript_edit(false, trace.as_mut(), &emit);
             if cancel.is_cancelled() {
+                self.transcript.save(true)?;
                 end_status = "interrupted".into();
                 break;
             }
-
-            // Mid-turn check: did the model edit `transcript.json` via `bash`?
-            self.process_transcript_edit(false, trace.as_mut(), &emit);
 
             // Append Freehand's signature post-turn meter line!
             if self.session.config.status_line {
@@ -649,6 +663,16 @@ impl Agent {
             elapsed_s,
             turns_used: step_turns,
         })
+    }
+
+    fn close_cancelled_calls(&mut self, pending: &[ToolCallRequest]) {
+        for call in pending {
+            self.transcript.push_tool_result(
+                &self.session.config.provider,
+                &call.call_id,
+                "[interrupted by the user before this finished]",
+            );
+        }
     }
 
     async fn compact_internal(
@@ -969,5 +993,33 @@ fn derive_title(text: &str) -> String {
         format!("{head}…")
     } else {
         first_line.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_tools_and_unread_steers_survive_turn_end() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("config.json"), r#"{"workdir":"/"}"#).unwrap();
+        let mut agent = Agent::new(SessionHandle::load_dir(dir.path()).unwrap()).unwrap();
+        let tx = agent.attach_steer_channel();
+        tx.send("one".into()).unwrap();
+        tx.send("two".into()).unwrap();
+        assert_eq!(agent.take_pending_steers(), ["one", "two"]);
+        assert!(tx.send("after".into()).is_err());
+        assert!(agent.take_pending_steers().is_empty());
+
+        agent.close_cancelled_calls(&[ToolCallRequest {
+            call_id: "id".into(),
+            name: "bash".into(),
+            arguments: "{}".into(),
+        }]);
+        agent.transcript.save(true).unwrap();
+        let saved = TranscriptManager::load_or_init(dir.path()).unwrap();
+        assert_eq!(saved.items[0]["type"], "function_call_output");
+        assert_eq!(saved.items[0]["call_id"], "id");
     }
 }

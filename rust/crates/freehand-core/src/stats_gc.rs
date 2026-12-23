@@ -231,17 +231,16 @@ fn collect_codex_sessions(
                         model = Some(m.to_string());
                     }
                 }
-            } else if ev_type == "event_msg" {
-                if payload.and_then(|p| p.get("type")).and_then(|t| t.as_str())
+            } else if ev_type == "event_msg"
+                && payload.and_then(|p| p.get("type")).and_then(|t| t.as_str())
                     == Some("token_count")
-                {
-                    if let Some(info) = payload.and_then(|p| p.get("info")) {
-                        if !info.is_null() {
-                            calls += 1;
-                            if let Some(tot) = info.get("total_token_usage") {
-                                if !tot.is_null() {
-                                    last_total = Some(tot.clone());
-                                }
+            {
+                if let Some(info) = payload.and_then(|p| p.get("info")) {
+                    if !info.is_null() {
+                        calls += 1;
+                        if let Some(tot) = info.get("total_token_usage") {
+                            if !tot.is_null() {
+                                last_total = Some(tot.clone());
                             }
                         }
                     }
@@ -444,7 +443,7 @@ pub fn collect_usage_stats_from_roots(
         })
         .collect();
 
-    rows.sort_by(|a, b| b.input_tokens.cmp(&a.input_tokens));
+    rows.sort_by_key(|row| std::cmp::Reverse(row.input_tokens));
 
     let width = rows
         .iter()
@@ -612,6 +611,26 @@ pub fn format_bytes_human(bytes: u64) -> String {
     }
 }
 
+fn list_gc_dirs(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    match fs::symlink_metadata(root) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Ok(meta) if meta.is_dir() => {}
+        _ => return Err(std::io::Error::other("cannot enumerate session directory")),
+    }
+    let mut dirs = Vec::new();
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if kind.is_symlink() {
+            return Err(std::io::Error::other("linked session directory"));
+        }
+        if kind.is_dir() {
+            dirs.push(entry.path());
+        }
+    }
+    Ok(dirs)
+}
+
 /// Prunes old `~/.freehand/trash`, orphaned `trace/`, old session `log/outputs`,
 /// missing-workdir `snapshots/` (running `git gc --auto` on active snapshot repos), and rotated `web.log.*`.
 pub fn run_garbage_collection(days: u32, dry_run: bool) -> GcReport {
@@ -637,7 +656,7 @@ pub fn run_garbage_collection(days: u32, dry_run: bool) -> GcReport {
                 removed: false,
                 skipped_reason: Some(msg),
             });
-            return;
+            return false;
         }
         let size = compute_dir_or_file_bytes(&target);
         let verb = if dry_run { "would remove" } else { "removed" };
@@ -671,61 +690,62 @@ pub fn run_garbage_collection(days: u32, dry_run: bool) -> GcReport {
             removed: !dry_run && removed,
             skipped_reason,
         });
+        removed
     };
 
     // 1. Old `~/.freehand/trash` entries
     let trash_dir = home.join("trash");
     let mut kept_trashed_ids: HashSet<String> = HashSet::new();
-    if trash_dir.is_dir() && !is_symlink(&trash_dir) {
-        if let Ok(entries) = fs::read_dir(&trash_dir) {
-            let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-            paths.sort();
-            for entry in paths {
-                let name = entry
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let trashed_marker = entry.join(".trashed-at");
-                let trashed_at = fs::read_to_string(&trashed_marker)
-                    .ok()
-                    .and_then(|s| s.trim().parse::<f64>().ok())
-                    .filter(|&ts| ts > 1_000_000.0)
-                    .unwrap_or_else(|| {
-                        if trashed_marker.exists() {
-                            file_mtime_unix(&trashed_marker)
-                        } else {
-                            file_mtime_unix(&entry)
-                        }
-                    });
+    let trash_paths = list_gc_dirs(&trash_dir);
+    let mut can_prune_traces = trash_paths.is_ok();
+    if let Ok(mut paths) = trash_paths {
+        paths.sort();
+        for entry in paths {
+            let name = entry
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let trashed_marker = entry.join(".trashed-at");
+            let trashed_at = fs::read_to_string(&trashed_marker)
+                .ok()
+                .and_then(|s| s.trim().parse::<f64>().ok())
+                .filter(|&ts| ts > 1_000_000.0)
+                .unwrap_or_else(|| {
+                    if trashed_marker.exists() {
+                        file_mtime_unix(&trashed_marker)
+                    } else {
+                        file_mtime_unix(&entry)
+                    }
+                });
 
-                if trashed_at < cutoff {
-                    record_removal("trash", format!("trash/{name}"), entry);
-                } else {
-                    kept_trashed_ids.insert(name.clone());
-                    if let Some((head, tail)) = name.rsplit_once('-') {
-                        if tail.len() == 10 && tail.chars().all(|c| c.is_ascii_digit()) {
-                            kept_trashed_ids.insert(head.to_string());
-                        }
+            if !(trashed_at > 0.0
+                && trashed_at < cutoff
+                && record_removal("trash", format!("trash/{name}"), entry))
+            {
+                kept_trashed_ids.insert(name.clone());
+                if let Some((head, tail)) = name.rsplit_once('-') {
+                    if tail.len() == 10 && tail.chars().all(|c| c.is_ascii_digit()) {
+                        kept_trashed_ids.insert(head.to_string());
                     }
                 }
             }
         }
     }
 
-    // 2. Orphaned `~/.freehand/trace/<session_id>` directories
     let sess_dir = home.join("sessions");
     let mut known_session_ids: HashSet<String> = kept_trashed_ids;
-    if sess_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&sess_dir) {
-            for e in entries.flatten() {
-                if e.path().is_dir() {
-                    known_session_ids.insert(e.file_name().to_string_lossy().to_string());
+    match list_gc_dirs(&sess_dir) {
+        Ok(dirs) => {
+            for path in dirs {
+                if let Some(id) = path.file_name() {
+                    known_session_ids.insert(id.to_string_lossy().to_string());
                 }
             }
         }
+        Err(_) => can_prune_traces = false,
     }
     let trace_root = home.join("trace");
-    if trace_root.is_dir() && !is_symlink(&trace_root) {
+    if can_prune_traces && trace_root.is_dir() && !is_symlink(&trace_root) {
         if let Ok(entries) = fs::read_dir(&trace_root) {
             let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
             paths.sort();
@@ -735,7 +755,7 @@ pub fn run_garbage_collection(days: u32, dry_run: bool) -> GcReport {
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_default();
-                    if !known_session_ids.contains(&name) {
+                    if !known_session_ids.contains(&name) && !is_symlink(&entry) {
                         record_removal("trace", format!("trace/{name} (orphaned)"), entry);
                     }
                 }
@@ -766,7 +786,7 @@ pub fn run_garbage_collection(days: u32, dry_run: bool) -> GcReport {
                 } else {
                     file_mtime_unix(&entry)
                 };
-                if mtime < cutoff {
+                if mtime > 0.0 && mtime < cutoff {
                     let name = entry
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
@@ -795,7 +815,12 @@ pub fn run_garbage_collection(days: u32, dry_run: bool) -> GcReport {
                 if wf.is_file() && !is_symlink(&wf) {
                     if let Ok(raw_target) = fs::read_to_string(&wf) {
                         let target = PathBuf::from(raw_target.trim());
-                        if !target.exists() && file_mtime_unix(&repo) < cutoff {
+                        let age = file_mtime_unix(&repo);
+                        if target.is_absolute()
+                            && matches!(target.try_exists(), Ok(false))
+                            && age > 0.0
+                            && age < cutoff
+                        {
                             record_removal(
                                 "snapshots",
                                 format!("snapshots/{name} (missing workdir)"),
@@ -824,10 +849,13 @@ pub fn run_garbage_collection(days: u32, dry_run: bool) -> GcReport {
             .flatten()
             .map(|e| e.path())
             .filter(|p| {
-                p.file_name()
-                    .and_then(|n| n.to_str())
-                    .map(|s| s.starts_with("web.log."))
-                    .unwrap_or(false)
+                fs::symlink_metadata(p).is_ok_and(|meta| meta.is_file())
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .and_then(|s| s.strip_prefix("web.log."))
+                        .is_some_and(|suffix| {
+                            !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                        })
             })
             .collect();
         logs.sort();
@@ -840,6 +868,18 @@ pub fn run_garbage_collection(days: u32, dry_run: bool) -> GcReport {
         }
     }
 
+    if !can_prune_traces {
+        let msg = "Skipped trace cleanup: could not safely enumerate sessions and trash.";
+        summary_lines.push(msg.to_owned());
+        actions.push(GcAction {
+            category: "trace".into(),
+            label: "trace".into(),
+            path: trace_root,
+            bytes: 0,
+            removed: false,
+            skipped_reason: Some(msg.into()),
+        });
+    }
     GcReport {
         days,
         dry_run,

@@ -1,5 +1,5 @@
 use crate::config::write_atomic_0600;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -56,54 +56,40 @@ impl TranscriptManager {
         let lg_path = Self::last_good_path(session_dir);
         fs::create_dir_all(session_dir.join(".state"))?;
 
-        if t_path.exists() {
-            let raw = fs::read(&t_path)?;
-            match parse_transcript_bytes(&raw) {
-                Ok(items) => {
-                    let sha = sha256_hex(&raw);
-                    let len = items.len();
-                    let snapshot = items.clone();
-                    return Ok(Self {
-                        session_dir: session_dir.to_path_buf(),
-                        items,
-                        transcript_sha: sha,
-                        saved_len: len,
-                        edited_pending: false,
-                        last_saved_items: snapshot,
-                        last_edit_pair: None,
-                    });
+        let (items, sha, restore) = match fs::read(&t_path) {
+            Ok(raw) => match parse_transcript_bytes(&raw) {
+                Ok(items) => (items, sha256_hex(&raw), false),
+                Err(err) => {
+                    let backup = fs::read(&lg_path)
+                        .context(err)
+                        .context("invalid transcript and no readable backup")?;
+                    let items = parse_transcript_bytes(&backup)
+                        .context("invalid transcript and backup; both files have been preserved")?;
+                    (items, String::new(), true)
                 }
-                Err(_) if lg_path.exists() => {
-                    let raw_lg = fs::read(&lg_path)?;
-                    if let Ok(items) = parse_transcript_bytes(&raw_lg) {
-                        let snapshot = items.clone();
-                        let mut mgr = Self {
-                            session_dir: session_dir.to_path_buf(),
-                            items,
-                            transcript_sha: String::new(),
-                            saved_len: 0,
-                            edited_pending: false,
-                            last_saved_items: snapshot,
-                            last_edit_pair: None,
-                        };
-                        mgr.save(true)?;
-                        return Ok(mgr);
-                    }
-                }
-                Err(_) => {}
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let items = match fs::read(&lg_path) {
+                    Ok(raw) => parse_transcript_bytes(&raw).context("invalid transcript backup")?,
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    Err(err) => return Err(err.into()),
+                };
+                (items, String::new(), true)
             }
-        }
-
+            Err(err) => return Err(err.into()),
+        };
         let mut mgr = Self {
             session_dir: session_dir.to_path_buf(),
-            items: Vec::new(),
-            transcript_sha: String::new(),
-            saved_len: 0,
+            saved_len: items.len(),
+            last_saved_items: items.clone(),
+            items,
+            transcript_sha: sha,
             edited_pending: false,
-            last_saved_items: Vec::new(),
             last_edit_pair: None,
         };
-        mgr.save(true)?;
+        if restore {
+            mgr.save(true)?;
+        }
         Ok(mgr)
     }
 
@@ -206,22 +192,50 @@ impl TranscriptManager {
     /// Freezes any local image file paths referenced in `transcript.json` into `<session_dir>/image-blobs/<sha256>`
     /// so subsequent working-tree edits or deletions never break conversation replay.
     fn capture_local_images(&mut self) {
-        let blobs_dir = self.session_dir.join("image-blobs");
+        let mut workdir = None;
         for item in &mut self.items {
-            freeze_images_in_value(item, &blobs_dir);
+            if item["role"] == "user" {
+                visit_images(&mut item["content"], &mut |url| {
+                    if url.starts_with("data:")
+                        || url.starts_with("freehand-image:")
+                        || url.starts_with("http://")
+                        || url.starts_with("https://")
+                    {
+                        return None;
+                    }
+                    let project = workdir.get_or_insert_with(|| {
+                        let cfg: Value = crate::session::read_optional_json(
+                            &self.session_dir.join("config.json"),
+                        )
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                        cfg["workdir"]
+                            .as_str()
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| self.session_dir.clone())
+                    });
+                    freeze_path(url, &self.session_dir, project)
+                });
+            }
         }
     }
 
     pub fn materialize_for_wire(&self) -> Vec<Value> {
-        let blobs_dir = self.session_dir.join("image-blobs");
-        self.items
-            .iter()
-            .map(|item| {
-                let mut cloned = item.clone();
-                expand_images_in_value(&mut cloned, &blobs_dir);
-                cloned
-            })
-            .collect()
+        let blobs = self.session_dir.join("image-blobs");
+        let mut items = self.items.clone();
+        for item in &mut items {
+            if item["role"] == "user" {
+                visit_images(&mut item["content"], &mut |url| {
+                    let digest = url.strip_prefix("freehand-image:")?;
+                    let bytes = verified_image_blob(&blobs, digest)?;
+                    let mime = image_mime(&bytes)?;
+                    let data = base64::engine::general_purpose::STANDARD.encode(bytes);
+                    Some(format!("data:{mime};base64,{data}"))
+                });
+            }
+        }
+        items
     }
 
     pub fn push_user_message(&mut self, provider: &str, text: &str, image_data_urls: &[String]) {
@@ -385,126 +399,104 @@ fn parse_data_url(url: &str) -> Option<(String, String)> {
     Some((meta.to_string(), data.to_string()))
 }
 
-fn guess_image_mime(path: &Path, bytes: &[u8]) -> &'static str {
+pub(crate) fn image_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return "image/png";
+        Some("image/png")
+    } else if bytes.starts_with(b"\xff\xd8\xff") {
+        Some("image/jpeg")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
+        Some("image/webp")
+    } else {
+        None
     }
-    if bytes.starts_with(b"\xff\xd8\xff") {
-        return "image/jpeg";
+}
+
+fn visit_images(content: &mut Value, convert: &mut impl FnMut(&str) -> Option<String>) {
+    let Some(blocks) = content.as_array_mut() else {
+        return;
+    };
+    for block in blocks {
+        if block["type"] == "tool_result" {
+            visit_images(&mut block["content"], convert);
+            continue;
+        }
+        let source = match block["type"].as_str() {
+            Some("input_image" | "image_url") => &mut block["image_url"],
+            Some("image") if block["source"]["type"] == "url" => &mut block["source"],
+            _ => continue,
+        };
+        let Some(url) = source.as_str().or_else(|| source["url"].as_str()) else {
+            continue;
+        };
+        let Some(new_url) = convert(url) else {
+            continue;
+        };
+        if source.is_string() {
+            *source = Value::String(new_url);
+        } else if source["type"] == "url" && new_url.starts_with("data:") {
+            if let Some((mime, data)) = parse_data_url(&new_url) {
+                *source = json!({"type":"base64", "media_type":mime, "data":data});
+            }
+        } else {
+            source["url"] = Value::String(new_url);
+        }
     }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return "image/gif";
+}
+
+fn read_local_image(path: &Path) -> Option<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 20_000_000 {
+        return None;
     }
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return "image/webp";
-    }
-    match path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("")
-        .to_lowercase()
-        .as_str()
+    let bytes = fs::read(path).ok()?;
+    image_mime(&bytes)?;
+    Some(bytes)
+}
+
+pub(crate) fn verified_image_blob(dir: &Path, digest: &str) -> Option<Vec<u8>> {
+    if digest.len() != 64
+        || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+        || !fs::symlink_metadata(dir).ok()?.is_dir()
     {
-        "jpg" | "jpeg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        _ => "image/png",
+        return None;
     }
+    let bytes = read_local_image(&dir.join(digest))?;
+    (sha256_hex(&bytes) == digest).then_some(bytes)
 }
 
-fn freeze_images_in_value(val: &mut Value, blobs_dir: &Path) {
-    match val {
-        Value::Object(map) => {
-            if let Some(Value::String(url)) = map.get_mut("image_url") {
-                if let Some(frozen) = maybe_freeze_path(url, blobs_dir) {
-                    *url = frozen;
-                }
-            }
-            for v in map.values_mut() {
-                freeze_images_in_value(v, blobs_dir);
-            }
-        }
-        Value::Array(arr) => {
-            for v in arr {
-                freeze_images_in_value(v, blobs_dir);
-            }
-        }
-        _ => {}
+fn freeze_path(raw: &str, session: &Path, workdir: &Path) -> Option<String> {
+    let path = if raw.starts_with("file:") {
+        url::Url::parse(raw).ok()?.to_file_path().ok()?
+    } else {
+        workdir.join(raw)
+    };
+    let path = path.canonicalize().ok()?;
+    let uploads = session.join("images");
+    let mut allowed = vec![workdir.to_owned(), std::env::temp_dir()];
+    #[cfg(unix)]
+    allowed.push(PathBuf::from("/tmp"));
+    if fs::symlink_metadata(&uploads).is_ok_and(|m| m.is_dir()) {
+        allowed.push(uploads);
     }
-}
-
-fn maybe_freeze_path(url_or_path: &str, blobs_dir: &Path) -> Option<String> {
-    if url_or_path.starts_with("data:")
-        || url_or_path.starts_with("http://")
-        || url_or_path.starts_with("https://")
-        || url_or_path.starts_with("freehand-image:")
+    if !allowed
+        .iter()
+        .any(|root| root.canonicalize().is_ok_and(|p| path.starts_with(p)))
     {
         return None;
     }
-    let clean = url_or_path.strip_prefix("file://").unwrap_or(url_or_path);
-    let p = Path::new(clean);
-    if !p.is_file() {
+    let bytes = read_local_image(&path)?;
+    let digest = sha256_hex(&bytes);
+    let blobs = session.join("image-blobs");
+    fs::create_dir_all(&blobs).ok()?;
+    if !fs::symlink_metadata(&blobs).ok()?.is_dir() {
         return None;
     }
-    let bytes = fs::read(p).ok()?;
-    if bytes.len() > 20_000_000 {
-        return None;
+    if verified_image_blob(&blobs, &digest).is_none() {
+        write_atomic_0600(&blobs.join(&digest), &bytes).ok()?;
     }
-    let hash = sha256_hex(&bytes);
-    let _ = fs::create_dir_all(blobs_dir);
-    let dest = blobs_dir.join(&hash);
-    if !dest.exists() {
-        let _ = fs::write(&dest, &bytes);
-    }
-    Some(format!("freehand-image:{hash}"))
-}
-
-fn expand_images_in_value(val: &mut Value, blobs_dir: &Path) {
-    match val {
-        Value::Object(map) => {
-            // Anthropic url source -> base64
-            if map.get("type").and_then(|t| t.as_str()) == Some("image") {
-                if let Some(src) = map.get("source").and_then(|s| s.as_object()).cloned() {
-                    if let Some(u) = src.get("url").and_then(|u| u.as_str()) {
-                        if let Some(hash) = u.strip_prefix("freehand-image:") {
-                            if let Ok(bytes) = fs::read(blobs_dir.join(hash)) {
-                                let mime = guess_image_mime(Path::new(""), &bytes);
-                                let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                                map.insert(
-                                    "source".into(),
-                                    json!({
-                                        "type": "base64",
-                                        "media_type": mime,
-                                        "data": b64
-                                    }),
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            for (k, v) in map.iter_mut() {
-                if (k == "image_url" || k == "url") && v.is_string() {
-                    let s = v.as_str().unwrap_or("");
-                    if let Some(hash) = s.strip_prefix("freehand-image:") {
-                        if let Ok(bytes) = fs::read(blobs_dir.join(hash)) {
-                            let mime = guess_image_mime(Path::new(""), &bytes);
-                            let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
-                            *v = Value::String(format!("data:{mime};base64,{b64}"));
-                        }
-                    }
-                } else {
-                    expand_images_in_value(v, blobs_dir);
-                }
-            }
-        }
-        Value::Array(arr) => {
-            for v in arr {
-                expand_images_in_value(v, blobs_dir);
-            }
-        }
-        _ => {}
-    }
+    Some(format!("freehand-image:{digest}"))
 }
 
 fn classify_context_item(item: &Value) -> ContextItemInfo {

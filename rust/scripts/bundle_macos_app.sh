@@ -13,7 +13,7 @@ ICNS="$RUST_ROOT/crates/freehand-desktop/icons/icon.icns"
 APP_DIR="$RUST_ROOT/target/release/bundle/macos/Freehand.app"
 
 echo "Building release binaries (v$VERSION)..."
-(cd "$RUST_ROOT" && cargo build --release --workspace)
+(cd "$RUST_ROOT" && cargo build --release --locked --workspace)
 
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"

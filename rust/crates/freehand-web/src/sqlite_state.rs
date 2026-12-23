@@ -25,7 +25,7 @@ fn is_allowed_ui_key(key: &str) -> bool {
 /// `freehand.draftFiles`, `freehand.seen`) and monotonic `(key, client, seq)` revision guards.
 pub struct WorkbenchStateStore {
     path: PathBuf,
-    conn: Mutex<Connection>,
+    conn: Mutex<Option<Connection>>,
 }
 
 impl WorkbenchStateStore {
@@ -33,34 +33,36 @@ impl WorkbenchStateStore {
         let root = freehand_home();
         let _ = ensure_dir_0700(&root);
         let path = root.join("workbench.sqlite3");
-        Self::open_at(path).unwrap_or_else(|_| {
-            let mem = Connection::open_in_memory().expect("in-memory sqlite fallback");
-            let _ = Self::init_schema(&mem);
-            Self {
-                path: root.join("workbench.sqlite3"),
-                conn: Mutex::new(mem),
-            }
-        })
+        let conn = Self::connect(&path).ok();
+        Self {
+            path,
+            conn: Mutex::new(conn),
+        }
     }
 
     pub fn open_at(path: PathBuf) -> Result<Self> {
+        let conn = Self::connect(&path)?;
+        Ok(Self {
+            path,
+            conn: Mutex::new(Some(conn)),
+        })
+    }
+
+    fn connect(path: &Path) -> Result<Connection> {
         if let Some(parent) = path.parent() {
             ensure_dir_0700(parent)?;
         }
-        let conn = Connection::open(&path)
+        let conn = Connection::open(path)
             .with_context(|| format!("failed opening workbench sqlite db {}", path.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
         }
         conn.busy_timeout(Duration::from_secs(10))?;
         let _ = conn.pragma_update(None, "journal_mode", "WAL");
         Self::init_schema(&conn)?;
-        Ok(Self {
-            path,
-            conn: Mutex::new(conn),
-        })
+        Ok(conn)
     }
 
     fn init_schema(conn: &Connection) -> Result<()> {
@@ -76,7 +78,13 @@ impl WorkbenchStateStore {
     }
 
     pub fn snapshot_json(&self) -> Value {
-        let conn = self.conn.lock().unwrap();
+        let mut slot = self.conn.lock().unwrap();
+        if slot.is_none() {
+            *slot = Self::connect(&self.path).ok();
+        }
+        let Some(conn) = slot.as_ref() else {
+            return Value::Object(Map::new());
+        };
         let mut out = Map::new();
         if let Ok(mut stmt) = conn.prepare("SELECT key, value FROM ui ORDER BY key") {
             if let Ok(rows) = stmt.query_map([], |row| {
@@ -125,7 +133,12 @@ impl WorkbenchStateStore {
             }
         }
 
-        let mut conn = self.conn.lock().unwrap();
+        // A successful HTTP save acknowledges and removes the desktop recovery copy.
+        let mut slot = self.conn.lock().unwrap();
+        let conn = match slot.as_mut() {
+            Some(conn) => conn,
+            None => slot.insert(Self::connect(&self.path)?),
+        };
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
         let check_and_record_newer = |rev_key: &str| -> Result<bool> {

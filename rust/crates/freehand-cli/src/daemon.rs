@@ -301,11 +301,7 @@ fn report_and_maybe_open(
     no_open: bool,
     json_out: bool,
 ) -> Result<()> {
-    if !no_open && !json_out {
-        let _ = open::that(&outcome.url);
-    } else if !no_open && json_out {
-        // When --background is invoked with --json and without --no-open, only open if explicitly interactive;
-        // desktop launchers pass --json --no-open or --background --json. Keep --no-open honored strictly:
+    if should_open_browser(no_open, json_out) {
         let _ = open::that(&outcome.url);
     }
 
@@ -325,6 +321,10 @@ fn report_and_maybe_open(
         );
     }
     Ok(())
+}
+
+pub fn should_open_browser(no_open: bool, json_out: bool) -> bool {
+    !no_open && !json_out
 }
 
 fn remove_own_daemon_state() {
@@ -374,7 +374,7 @@ pub async fn run_web_daemon(cwd: PathBuf, port: u16) -> Result<()> {
         let mut idle_since = Instant::now();
         loop {
             tokio::time::sleep(poll_interval).await;
-            let active = watch_state.hub.any_busy() || watch_state.terminals.count() > 0;
+            let active = watch_state.hub.any_busy() || watch_state.terminals.any_running();
             if active {
                 idle_since = Instant::now();
             } else if idle_since.elapsed().as_secs_f64() >= idle_limit_s {

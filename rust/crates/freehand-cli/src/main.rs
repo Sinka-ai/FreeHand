@@ -17,7 +17,7 @@ use freehand_core::calltrace::{inspect_trace, trace_dir_for_path, verify_trace};
 use freehand_core::cloud_providers::{resolve_copilot_raw_token, resolve_google_vertex_token};
 use freehand_core::config::{
     default_api_base_for_provider, default_model_for_provider, find_service, freehand_home,
-    metadata_json, UserConfig, SERVICES,
+    lookup_model_metadata, metadata_json, UserConfig, SERVICES,
 };
 use freehand_core::export::{export_session_html, export_session_markdown};
 use freehand_core::mcp::{
@@ -38,7 +38,7 @@ use freehand_web::{start_web_server, WebServerOptions};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, Read, Write};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -49,15 +49,16 @@ use tokio_util::sync::CancellationToken;
 #[command(
     name = "freehand",
     version = VERSION,
+    group = clap::ArgGroup::new("source_session").args(["resume", "continue_last"]),
     about = "Freehand (Rust): An agent harness that leaves the decisions to the model."
 )]
 struct Cli {
     /// Run headlessly: activity on stderr, final summary on stdout (`-p -` reads stdin)
-    #[arg(short = 'p', long = "print")]
+    #[arg(short = 'p', long = "print", conflicts_with = "first_message")]
     print_task: Option<String>,
 
     /// With `-p`, emit NDJSON structured events on stdout
-    #[arg(long)]
+    #[arg(long, requires = "print_task")]
     json: bool,
 
     /// Continue most recent session in current working directory
@@ -69,7 +70,11 @@ struct Cli {
     resume: Option<String>,
 
     /// Fork/branch a resumed session into a new copy
-    #[arg(long = "fork", visible_alias = "fork-session")]
+    #[arg(
+        long = "fork",
+        visible_alias = "fork-session",
+        requires = "source_session"
+    )]
     fork: bool,
 
     /// Override model for this session
@@ -323,6 +328,48 @@ enum McpSubcommand {
     },
 }
 
+#[derive(Clone, Debug)]
+struct ResumeOptions {
+    fork: bool,
+    model: Option<String>,
+    effort: Option<String>,
+}
+
+impl ResumeOptions {
+    fn apply(&self, mut session: SessionHandle) -> Result<SessionHandle> {
+        if self.fork {
+            session = session.fork()?;
+        }
+        if let Some(model) = &self.model {
+            session.config.model = model.clone();
+            if let Some(window) = lookup_model_metadata(model).context_window {
+                session.config.context_window = Some(window);
+            }
+        }
+        if let Some(effort) = &self.effort {
+            session.config.reasoning_effort = effort.clone();
+        }
+        if self.model.is_some() || self.effort.is_some() {
+            session.save_config()?;
+        }
+        Ok(session)
+    }
+}
+
+fn read_task(raw: &str, mut input: impl Read) -> Result<String> {
+    let mut buf = String::new();
+    let task = if raw.trim() == "-" {
+        input.read_to_string(&mut buf)?;
+        buf.trim()
+    } else {
+        raw.trim()
+    };
+    if task.is_empty() {
+        bail!("No task. Supply text after -p or pipe it to `freehand -p -`.");
+    }
+    Ok(task.to_owned())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -343,75 +390,76 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    let is_headless = cli.print_task.is_some();
-    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let mut open_resume_picker = false;
-
-    let mut session = match &cli.resume {
-        Some(sid) if !sid.trim().is_empty() => SessionHandle::load_by_id_or_prefix(sid.trim())?,
-        Some(_) => {
-            if is_headless {
-                SessionHandle::latest_for_cwd(&cwd)?
-            } else {
-                open_resume_picker = true;
-                SessionHandle::latest_for_cwd(&cwd).or_else(|_| {
-                    SessionHandle::create(CreateSessionOpts {
-                        cwd: Some(cwd.clone()),
-                        no_project: false,
-                        interactive: true,
-                        web: false,
-                        provider: cli.provider.clone(),
-                        model: cli.model.clone(),
-                        api_base: cli.api_base.clone(),
-                        api_key_env: cli.api_key_env.clone(),
-                        effort: cli.effort.clone(),
-                    })
-                })?
+    let task = match cli.print_task {
+        Some(raw) => match read_task(&raw, io::stdin()) {
+            Ok(task) => Some(task),
+            Err(error) => {
+                eprintln!("{error}");
+                std::process::exit(2);
             }
+        },
+        None if !io::stdin().is_terminal() || !io::stdout().is_terminal() => {
+            eprintln!(
+                "Interactive mode requires a terminal. Use `freehand -p <task>` for scripts."
+            );
+            std::process::exit(2);
         }
-        None if cli.continue_last => SessionHandle::latest_for_cwd(&cwd)?,
-        None => SessionHandle::create(CreateSessionOpts {
+        None => None,
+    };
+    let is_headless = task.is_some();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let mut picker = None;
+    let previous = match cli.resume.as_deref().map(str::trim) {
+        Some(id) if !id.is_empty() => Some(SessionHandle::load_by_id_or_prefix(id)?),
+        _ if cli.continue_last || cli.resume.is_some() => match SessionHandle::latest_for_cwd(&cwd)
+        {
+            Ok(session) => Some(session),
+            Err(err) if cli.fork => return Err(err),
+            Err(err) => {
+                eprintln!("{err}. Starting a new session.");
+                None
+            }
+        },
+        _ => None,
+    };
+    let resumed = previous.is_some();
+    let session = if let Some(previous) = previous {
+        if cli.provider.is_some() || cli.api_base.is_some() || cli.api_key_env.is_some() {
+            eprintln!("Resumed sessions keep their saved provider, API base and key source.");
+        }
+        let options = ResumeOptions {
+            fork: cli.fork,
+            model: cli.model,
+            effort: cli.effort,
+        };
+        if cli.resume.as_deref().is_some_and(|id| id.trim().is_empty()) && !is_headless {
+            picker = Some(options);
+            previous
+        } else {
+            options.apply(previous)?
+        }
+    } else {
+        SessionHandle::create(CreateSessionOpts {
             cwd: Some(cwd),
-            no_project: false,
             interactive: !is_headless,
-            web: false,
-            provider: cli.provider.clone(),
-            model: cli.model.clone(),
-            api_base: cli.api_base.clone(),
-            api_key_env: cli.api_key_env.clone(),
-            effort: cli.effort.clone(),
-        })?,
+            provider: cli.provider,
+            model: cli.model,
+            api_base: cli.api_base,
+            api_key_env: cli.api_key_env,
+            effort: cli.effort,
+            ..Default::default()
+        })?
     };
 
-    if cli.fork && (cli.resume.is_some() || cli.continue_last) && !open_resume_picker {
-        session = session.fork()?;
-    }
-
-    if let Some(m) = &cli.model {
-        session.config.model = m.clone();
-        let _ = session.save_config();
-    }
-    if let Some(e) = &cli.effort {
-        session.config.reasoning_effort = e.clone();
-        let _ = session.save_config();
-    }
-
-    if let Some(raw_task) = cli.print_task {
-        let task = if raw_task == "-" {
-            let mut buf = String::new();
-            io::stdin().read_to_string(&mut buf)?;
-            buf
-        } else {
-            raw_task
-        };
-        let code = headless::run_headless(session, task, cli.json).await?;
+    if let Some(task) = task {
+        let code = headless::run_headless(session, task, cli.json, resumed).await?;
         if code != 0 {
             std::process::exit(code);
         }
         return Ok(());
     }
 
-    tui::run_interactive_tui(session, cli.first_message, open_resume_picker).await?;
+    tui::run_interactive_tui(session, cli.first_message, picker).await?;
     Ok(())
 }
 
@@ -458,7 +506,7 @@ async fn handle_subcommand(cmd: Commands, top_overrides: AcpSessionOverrides) ->
                 println!("Press Ctrl+C to stop.");
             }
 
-            if !no_open && !json_out {
+            if daemon::should_open_browser(no_open, json_out) {
                 let _ = open::that(&srv.url);
             }
 
@@ -533,19 +581,8 @@ async fn handle_subcommand(cmd: Commands, top_overrides: AcpSessionOverrides) ->
         }
 
         Commands::Status => {
-            let cfg = UserConfig::load();
-            let provider = cfg
-                .provider
-                .clone()
-                .unwrap_or_else(|| "openai-responses".into());
-            let model = cfg
-                .model
-                .clone()
-                .unwrap_or_else(|| default_model_for_provider(&provider).into());
-            let api_base = cfg
-                .api_base
-                .clone()
-                .unwrap_or_else(|| default_api_base_for_provider(&provider).into());
+            let cfg = UserConfig::try_load()?;
+            let (provider, model, api_base) = configured_defaults(&cfg);
 
             println!("Freehand v{VERSION} (Rust)");
             println!("Home:     {}", freehand_home().display());
@@ -605,11 +642,9 @@ async fn handle_subcommand(cmd: Commands, top_overrides: AcpSessionOverrides) ->
                 return Ok(0);
             }
 
-            let active_provider = provider.unwrap_or_else(|| {
-                UserConfig::load()
-                    .provider
-                    .unwrap_or_else(|| "openai-responses".into())
-            });
+            let active_provider = provider
+                .or(top_overrides.provider)
+                .unwrap_or_else(|| configured_defaults(&UserConfig::load()).0);
             println!("Preset services & default models (active provider: {active_provider}):");
             for svc in SERVICES {
                 println!(
@@ -656,7 +691,7 @@ async fn handle_subcommand(cmd: Commands, top_overrides: AcpSessionOverrides) ->
             limit,
             output,
             html,
-            yes: _,
+            yes,
         } => {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             match action.as_str() {
@@ -664,9 +699,15 @@ async fn handle_subcommand(cmd: Commands, top_overrides: AcpSessionOverrides) ->
                     let Some(sid) = id else {
                         bail!("Usage: freehand sessions rm <SESSION_ID>");
                     };
-                    let resolved_id = SessionHandle::load_by_id_or_prefix(&sid)
-                        .map(|s| s.id)
-                        .unwrap_or(sid);
+                    let resolved_id = SessionHandle::load_by_id_or_prefix(&sid)?.id;
+                    if !yes {
+                        eprint!("Move session {resolved_id} to trash? [y/N] ");
+                        io::stderr().flush()?;
+                        if !confirmed(io::stdin().lock())? {
+                            eprintln!("No session was moved. Use --yes to skip this prompt.");
+                            return Ok(1);
+                        }
+                    }
                     trash_session(&resolved_id)?;
                     println!("Moved session {resolved_id} to trash.");
                     Ok(0)
@@ -735,8 +776,8 @@ async fn handle_subcommand(cmd: Commands, top_overrides: AcpSessionOverrides) ->
                         return Ok(0);
                     }
                     println!(
-                        "{:<24} {:<16} {:<18} {:>5} {:>10}  {}",
-                        "SESSION ID", "UPDATED", "MODEL", "TURNS", "IN TOKENS", "TITLE"
+                        "{:<24} {:<16} {:<18} {:>5} {:>10}  TITLE",
+                        "SESSION ID", "UPDATED", "MODEL", "TURNS", "IN TOKENS"
                     );
                     for s in sessions.into_iter().take(limit) {
                         let title = if s.record.title.trim().is_empty() {
@@ -848,8 +889,8 @@ async fn handle_subcommand(cmd: Commands, top_overrides: AcpSessionOverrides) ->
                 format_bytes_human(rep.trace_bytes)
             );
             println!(
-                "{:>4}  {:>4}  {:>5}  {:>4}  {:>8}  {}",
-                "#", "TURN", "ITEMS", "NEW", "LATENCY", "OUTCOME"
+                "{:>4}  {:>4}  {:>5}  {:>4}  {:>8}  OUTCOME",
+                "#", "TURN", "ITEMS", "NEW", "LATENCY"
             );
             for r in &rep.requests {
                 let lat = r
@@ -893,7 +934,7 @@ async fn handle_subcommand(cmd: Commands, top_overrides: AcpSessionOverrides) ->
 
         Commands::Skills => {
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-            let trusted = UserConfig::load().is_project_trusted(&cwd).unwrap_or(true);
+            let trusted = UserConfig::load().is_project_trusted(&cwd).unwrap_or(false);
             let skills = discover_skills(&cwd, trusted);
             if skills.is_empty() {
                 println!("No SKILL.md skills found.");
@@ -957,6 +998,10 @@ async fn handle_subcommand(cmd: Commands, top_overrides: AcpSessionOverrides) ->
 
         Commands::Gc { days, dry_run } => {
             let rep = run_garbage_collection(days, dry_run);
+            let failed = rep
+                .actions
+                .iter()
+                .any(|action| action.skipped_reason.is_some());
             if rep.summary_lines.is_empty() {
                 println!("Nothing to clean (threshold: {days} day(s)).");
             } else {
@@ -969,7 +1014,7 @@ async fn handle_subcommand(cmd: Commands, top_overrides: AcpSessionOverrides) ->
                     format_bytes_human(rep.freed_bytes)
                 );
             }
-            Ok(0)
+            Ok(i32::from(failed))
         }
 
         Commands::Check {
@@ -1008,7 +1053,7 @@ async fn handle_login(
     port: u16,
     no_browser: bool,
     new_account: bool,
-    _allow_plaintext: bool,
+    allow_plaintext: bool,
 ) -> Result<i32> {
     // 1. ChatGPT PKCE OAuth flow (`service == "chatgpt"` without custom `--key-env`)
     if key_env.is_none() && service.eq_ignore_ascii_case("chatgpt") {
@@ -1043,8 +1088,9 @@ async fn handle_login(
             return Ok(1);
         }
 
-        let mut cfg = UserConfig::load();
-        if make_default || cfg.provider.is_none() {
+        let mut cfg = UserConfig::try_load()?;
+        if make_default || !has_default_connection(&cfg) {
+            set_login_auth(&mut cfg, "chatgpt");
             cfg.provider = Some("openai-responses".into());
             cfg.api_base = Some("https://api.openai.com/v1".into());
             cfg.api_key_env = None;
@@ -1083,7 +1129,8 @@ async fn handle_login(
             format!("https://aiplatform.googleapis.com/v1/projects/{resolved_proj}/locations/{loc}")
         };
 
-        let mut cfg = UserConfig::load();
+        let mut cfg = UserConfig::try_load()?;
+        set_login_auth(&mut cfg, "google");
         cfg.provider = Some(preset.provider.into());
         cfg.api_base = Some(api_base.clone());
         cfg.api_key_env = preset.api_key_env.map(|s| s.into());
@@ -1114,7 +1161,8 @@ async fn handle_login(
         if let Ok((_, src)) = resolve_copilot_raw_token(&store).await {
             println!("GitHub Copilot credentials ready via {src}.");
         } else {
-            let secret = prompt_line("Enter GitHub / Copilot token (COPILOT_GITHUB_TOKEN): ")?;
+            confirm_copilot_storage(allow_plaintext)?;
+            let secret = prompt_secret("Enter GitHub / Copilot token (COPILOT_GITHUB_TOKEN): ")?;
             if secret.is_empty() {
                 bail!("Token cannot be empty.");
             }
@@ -1124,8 +1172,9 @@ async fn handle_login(
                 AuthStore::path().display()
             );
         }
-        let mut cfg = UserConfig::load();
-        if make_default || cfg.provider.is_none() {
+        let mut cfg = UserConfig::try_load()?;
+        if make_default || !has_default_connection(&cfg) {
+            set_login_auth(&mut cfg, "auto");
             cfg.provider = Some("copilot".into());
             cfg.api_base = Some("https://api.githubcopilot.com".into());
             cfg.api_key_env = Some("COPILOT_GITHUB_TOKEN".into());
@@ -1147,15 +1196,18 @@ async fn handle_login(
     }
 
     let target = key_env.as_deref().unwrap_or(service);
+    if target.eq_ignore_ascii_case("copilot") || target.eq_ignore_ascii_case("COPILOT_GITHUB_TOKEN")
+    {
+        confirm_copilot_storage(allow_plaintext)?;
+    }
     let secret = match key {
         Some(k) => k.trim().to_string(),
-        None => prompt_line(&format!("Enter API key for '{target}': "))?,
+        None => prompt_secret(&format!("Enter API key for '{target}': "))?,
     };
     if secret.is_empty() {
         bail!("API key cannot be empty.");
     }
 
-    let had_any_creds = list_credential_statuses().iter().any(|c| c.present);
     let saved_var = save_service_api_key(target, &secret)?;
     println!(
         "Saved {} in {} (0600).",
@@ -1174,8 +1226,16 @@ async fn handle_login(
             )?;
             let computed_model = deployment.unwrap_or_else(|| preset.default_model.to_string());
 
-            let mut cfg = UserConfig::load();
-            if make_default || cfg.provider.is_none() || !had_any_creds {
+            let mut cfg = UserConfig::try_load()?;
+            if make_default || !has_default_connection(&cfg) {
+                set_login_auth(
+                    &mut cfg,
+                    if preset.id == "copilot" {
+                        "auto"
+                    } else {
+                        "api_key"
+                    },
+                );
                 cfg.provider = Some(preset.provider.into());
                 cfg.api_base = Some(computed_base);
                 cfg.api_key_env = Some(saved_var);
@@ -1278,6 +1338,101 @@ fn compute_service_api_base(
             ))
         }
         _ => Ok(default_base.to_string()),
+    }
+}
+
+fn has_default_connection(cfg: &UserConfig) -> bool {
+    let (active, _) = cfg.effective_connection_config();
+    cfg.provider.is_some() || cfg.api_base.is_some() || cfg.connections.contains_key(&active)
+}
+
+fn set_login_auth(cfg: &mut UserConfig, auth: &str) {
+    cfg.extra.insert("auth".into(), Value::String(auth.into()));
+    // Explicit null overrides stale gateway options even when inherited from a saved profile.
+    for key in ["gateway", "request_extra"] {
+        cfg.extra.insert(key.into(), Value::Null);
+    }
+}
+
+fn configured_defaults(cfg: &UserConfig) -> (String, String, String) {
+    let (_, connection) = cfg.effective_connection_config();
+    let field = |key: &str| {
+        connection
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    };
+    let provider = field("provider").unwrap_or("openai-responses");
+    let model = field("model").unwrap_or_else(|| default_model_for_provider(provider));
+    let base = field("api_base").unwrap_or_else(|| default_api_base_for_provider(provider));
+    (provider.to_owned(), model.to_owned(), base.to_owned())
+}
+
+fn confirmed(mut input: impl io::BufRead) -> io::Result<bool> {
+    let mut line = String::new();
+    input.read_line(&mut line)?;
+    Ok(matches!(
+        line.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
+fn confirm_copilot_storage(allow_plaintext: bool) -> Result<()> {
+    if allow_plaintext {
+        return Ok(());
+    }
+    if !io::stdin().is_terminal() {
+        bail!("To store the Copilot token locally in plain text, pass --allow-plaintext.");
+    }
+    eprint!(
+        "Store the Copilot token in plain text in {}? [y/N] ",
+        AuthStore::path().display()
+    );
+    io::stderr().flush()?;
+    if !confirmed(io::stdin().lock())? {
+        bail!("Nothing was saved.");
+    }
+    Ok(())
+}
+
+fn prompt_secret(prompt: &str) -> Result<String> {
+    use crossterm::event::{read, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
+
+    if !io::stdin().is_terminal() {
+        return prompt_line(prompt);
+    }
+    struct RestoreTerminal;
+    impl Drop for RestoreTerminal {
+        fn drop(&mut self) {
+            let _ = disable_raw_mode();
+            eprintln!();
+        }
+    }
+    eprint!("{prompt}");
+    io::stderr().flush()?;
+    enable_raw_mode()?;
+    let _restore = RestoreTerminal;
+    let mut line = String::new();
+    loop {
+        let Event::Key(key) = read()? else { continue };
+        if key.kind != KeyEventKind::Press {
+            continue;
+        }
+        match key.code {
+            KeyCode::Enter => return Ok(line.trim().to_string()),
+            KeyCode::Esc => bail!("Cancelled."),
+            KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                bail!("Cancelled.")
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => line.clear(),
+            KeyCode::Backspace => {
+                line.pop();
+            }
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => line.push(c),
+            _ => {}
+        }
     }
 }
 
@@ -1858,7 +2013,7 @@ mod tests {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::sync::Mutex as AsyncMutex;
 
-    fn test_env_lock() -> &'static AsyncMutex<()> {
+    pub(crate) fn test_env_lock() -> &'static AsyncMutex<()> {
         static LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| AsyncMutex::new(()))
     }
@@ -2212,6 +2367,63 @@ mod tests {
     }
 
     #[test]
+    fn cli_rejects_conflicting_session_sources_and_missing_tasks() {
+        assert!(Cli::try_parse_from(["freehand", "--json"]).is_err());
+        assert!(Cli::try_parse_from(["freehand", "--fork"]).is_err());
+        assert!(Cli::try_parse_from(["freehand", "-p", "one", "two"]).is_err());
+        assert!(Cli::try_parse_from(["freehand", "-c", "--resume", "id"]).is_err());
+        assert!(Cli::try_parse_from(["freehand", "-c", "--fork"]).is_ok());
+        assert!(Cli::try_parse_from(["freehand", "--resume", "--fork"]).is_ok());
+        assert!(Cli::try_parse_from(["freehand", "-p", "-", "--json"]).is_ok());
+        assert!(read_task("   ", io::empty()).is_err());
+        assert!(read_task("-", &b" \n"[..]).is_err());
+        assert_eq!(read_task("-", " привет\n".as_bytes()).unwrap(), "привет");
+    }
+
+    #[test]
+    fn session_trashing_requires_an_affirmative_answer() {
+        for answer in ["", "\n", "No\n", "yesterday\n"] {
+            assert!(!confirmed(answer.as_bytes()).unwrap());
+        }
+        for answer in ["y\n", " YES \n"] {
+            assert!(confirmed(answer.as_bytes()).unwrap());
+        }
+    }
+
+    #[test]
+    fn web_json_launch_never_opens_a_browser() {
+        assert!(daemon::should_open_browser(false, false));
+        assert!(!daemon::should_open_browser(false, true));
+        assert!(!daemon::should_open_browser(true, false));
+        assert!(!daemon::should_open_browser(true, true));
+    }
+
+    #[test]
+    fn status_uses_the_effective_connection_profile() {
+        let mut cfg: UserConfig = serde_json::from_value(json!({
+            "active_connection": "gateway",
+            "connections": {"gateway": {"config": {
+                "gateway": {"name": "local"}, "auth": "none",
+                "provider": "openai-chat", "model": "local-model", "api_base": "http://127.0.0.1:8000/v1"
+            }}}
+        })).unwrap();
+        assert!(has_default_connection(&cfg));
+        assert_eq!(
+            configured_defaults(&cfg),
+            (
+                "openai-chat".into(),
+                "local-model".into(),
+                "http://127.0.0.1:8000/v1".into()
+            )
+        );
+        set_login_auth(&mut cfg, "api_key");
+        let (_, effective) = cfg.effective_connection_config();
+        assert_eq!(effective["auth"], "api_key");
+        assert!(!effective.contains_key("gateway"));
+        assert_eq!(cfg.connections["gateway"]["config"]["auth"], "none");
+    }
+
+    #[test]
     fn test_cli_clap_all_subcommands_parse_cleanly() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
@@ -2475,14 +2687,12 @@ mod tests {
                             }
                         }
                     }
-                    "agent_message_chunk" => {
+                    "agent_message_chunk"
                         if upd["content"]["text"]
                             .as_str()
-                            .unwrap_or("")
-                            .contains("All done!")
-                        {
-                            saw_message = true;
-                        }
+                            .is_some_and(|text| text.contains("All done!")) =>
+                    {
+                        saw_message = true;
                     }
                     _ => {}
                 }

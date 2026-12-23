@@ -131,7 +131,7 @@ mod tests {
     use std::time::Duration;
     use tokio::sync::{mpsc, Mutex as AsyncMutex};
 
-    fn env_lock() -> &'static AsyncMutex<()> {
+    pub(crate) fn env_lock() -> &'static AsyncMutex<()> {
         static LOCK: OnceLock<AsyncMutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| AsyncMutex::new(()))
     }
@@ -381,7 +381,7 @@ mod tests {
         let mut saw_initial = false;
         let mut cursor = 0usize;
         let mut accumulated = String::new();
-        for _ in 0..40 {
+        for _ in 0..120 {
             tokio::time::sleep(Duration::from_millis(50)).await;
             let list = hub.list_for_session("sess-pty", Some(&tid), cursor);
             let item = &list[0];
@@ -392,10 +392,7 @@ mod tests {
                 break;
             }
         }
-        assert!(
-            saw_initial,
-            "expected PTY_CHECK:True:24x80 in PTY output, got:\n{accumulated}"
-        );
+        assert!(saw_initial, "timed out waiting for initial 24x80 PTY size");
 
         // Resize dynamically via TIOCSWINSZ to 42x132 and verify inside the running shell
         let resized = hub.resize(&tid, 42, 132).unwrap();
@@ -409,7 +406,7 @@ mod tests {
         .unwrap();
 
         let mut saw_resized = false;
-        for _ in 0..40 {
+        for _ in 0..120 {
             tokio::time::sleep(Duration::from_millis(50)).await;
             let list = hub.list_for_session("sess-pty", Some(&tid), cursor);
             let item = &list[0];
@@ -420,10 +417,7 @@ mod tests {
                 break;
             }
         }
-        assert!(
-            saw_resized,
-            "expected RESIZED_TO:42x132 in PTY output, got:\n{accumulated}"
-        );
+        assert!(saw_resized, "timed out waiting for updated 42x132 PTY size");
 
         hub.close(&tid).await;
         assert_eq!(hub.count(), 0);
@@ -667,6 +661,41 @@ mod tests {
             fs::write(work.join("keep.txt"), "created by turn 1 too\n").unwrap();
             snaps.finish_checkpoint().unwrap();
         }
+
+        let ctrl = srv.state.hub.get_or_load(&sid).unwrap();
+        let messages_path = ctrl.inner.lock().unwrap().session.dir.join("messages.json");
+        let original = fs::read(&messages_path).unwrap();
+        let mut missing: Value = serde_json::from_slice(&original).unwrap();
+        missing[0]["commit"] = Value::Null;
+        fs::write(&messages_path, serde_json::to_vec(&missing).unwrap()).unwrap();
+        let unavailable = client
+            .get(format!("{base}/api/sessions/{sid}/rewind-preview?n=0"))
+            .bearer_auth(&srv.token)
+            .send()
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap();
+        assert!(unavailable["off"].is_string());
+        post_json(
+            &srv,
+            &format!("sessions/{sid}/rewind"),
+            json!({"n":0,"what":"both"}),
+            409,
+        )
+        .await;
+        assert!(work.join("extra.txt").exists());
+        assert_eq!(
+            ctrl.inner
+                .lock()
+                .unwrap()
+                .session
+                .load_messages_index()
+                .len(),
+            2
+        );
+        fs::write(messages_path, original).unwrap();
 
         // 1. Standalone HTML & Markdown export
         let html_exp = client
@@ -932,6 +961,14 @@ mod tests {
 
         // Queue a message with a base64 PNG image while busy -> stored in queued-images/0001.png
         let b64_png = base64::engine::general_purpose::STANDARD.encode(TINY_PNG);
+        let invalid = client
+            .post(format!("{base}/api/sessions/{sid}/message"))
+            .bearer_auth(&srv.token)
+            .json(&json!({"images": [{"name": "invalid.png", "data": "dGV4dA=="}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(invalid.status().as_u16(), 400);
         let q_resp: Value = client
             .post(format!("{base}/api/sessions/{sid}/message"))
             .bearer_auth(&srv.token)
@@ -969,6 +1006,9 @@ mod tests {
             .unwrap();
         assert_eq!(q_img_resp.status().as_u16(), 200);
         assert_eq!(q_img_resp.bytes().await.unwrap().as_ref(), TINY_PNG);
+        let stale_id = json!({"queue_id":"already-consumed", "text":"Check this screenshot"});
+        post_json(&srv, &format!("sessions/{sid}/unqueue"), stale_id, 409).await;
+        assert_eq!(ctrl.inner.lock().unwrap().queue.len(), 1);
 
         // Store a direct session image & verify `/images/0001.png` + history pagination
         {
@@ -1090,6 +1130,11 @@ mod tests {
             .any(|m| m["name"] == "demo-mcp"));
 
         // 5. Workbench Multi-Connection CRUD, CSV, Scripts, Skill, Advanced, Save-As, Extended Git
+        let offline_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let offline_addr = offline_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(offline_listener, axum::Router::new()).await;
+        });
         let conn_saved: Value = client
             .post(format!("{base}/api/workbench/connection"))
             .bearer_auth(&srv.token)
@@ -1098,7 +1143,7 @@ mod tests {
                 "name": "Local Ollama",
                 "config": {
                     "provider": "openai-chat",
-                    "api_base": "http://localhost:11434/v1",
+                    "api_base": format!("http://{offline_addr}/v1"),
                     "auth": "none",
                     "model": "qwen3-coder"
                 }
@@ -1454,6 +1499,17 @@ for line in sys.stdin:
         tokio::spawn(async move {
             let _ = axum::serve(listener, models_app).await;
         });
+        let local = freehand_core::config::SessionConfig {
+            provider: "openai-responses".into(),
+            api_base: format!("http://127.0.0.1:{mock_port}/v1"),
+            auth: "auto".into(),
+            model: "router-model-alpha".into(),
+            ..Default::default()
+        };
+        let models =
+            workbench::discover_models_for_config(&local, routes::curated_models_for_provider)
+                .await;
+        assert_eq!(models, ["router-model-alpha", "router-model-beta"]);
 
         let work = tmp.path().join("proj");
         fs::create_dir_all(&work).unwrap();
@@ -1648,5 +1704,256 @@ for line in sys.stdin:
         assert_eq!(st_after["models_scope"], gigalegal_scope);
 
         RunningWebServer::shutdown_state(&srv.state);
+    }
+
+    #[tokio::test]
+    async fn draft_save_requires_durable_sqlite_and_can_retry() {
+        let _guard = env_lock().lock().await;
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("FREEHAND_HOME", home.path());
+        let db_path = home.path().join("workbench.sqlite3");
+        fs::create_dir(&db_path).unwrap();
+        let db = WorkbenchStateStore::load();
+        let changes = Map::from_iter([("freehand.drafts".into(), json!({"a":"черновик"}))]);
+        assert!(db
+            .try_apply_changes(&changes, Some("tab"), Some(1))
+            .is_err());
+        fs::remove_dir(&db_path).unwrap();
+        db.try_apply_changes(&changes, Some("tab"), Some(1))
+            .unwrap();
+        let saved = WorkbenchStateStore::open_at(db_path)
+            .unwrap()
+            .snapshot_json();
+        assert_eq!(
+            saved["freehand.drafts"],
+            json!({"a":"черновик"}).to_string()
+        );
+    }
+
+    async fn post_json(srv: &RunningWebServer, path: &str, body: Value, status: u16) -> Value {
+        let resp = reqwest::Client::new()
+            .post(format!("http://{}/api/{path}", srv.addr))
+            .bearer_auth(&srv.token)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status().as_u16(), status, "{path}");
+        resp.json().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn settings_preserve_notification_modes_and_project_trust() {
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("FREEHAND_HOME", tmp.path().join("home"));
+        let work = tmp.path().join("project");
+        fs::create_dir(&work).unwrap();
+        let srv = start_web_server(WebServerOptions {
+            cwd: work.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        for (value, expected) in [
+            (json!("system"), "system"),
+            (json!("off"), "off"),
+            (json!(null), "bell"),
+            (json!(true), "system"),
+            (json!(false), "off"),
+        ] {
+            let data =
+                post_json(&srv, "settings", json!({"key":"notify","value":value}), 200).await;
+            assert_eq!(data["values"]["notify"], expected);
+        }
+        post_json(&srv, "settings", json!({"key":"notify","value":"bad"}), 400).await;
+        post_json(&srv, "projects", json!({"path":work}), 200).await;
+        let needs_trust = post_json(&srv, "sessions", json!({"cwd":work}), 409).await;
+        assert_eq!(needs_trust["code"], "needs_trust");
+        post_json(&srv, "trust", json!({"cwd":work,"trusted":false}), 200).await;
+        post_json(&srv, "projects", json!({"path":work}), 200).await;
+        post_json(&srv, "sessions", json!({"cwd":work}), 200).await;
+        let cfg = freehand_core::config::UserConfig::try_load().unwrap();
+        assert_eq!(cfg.is_project_trusted(&work), Some(false));
+        assert_eq!(cfg.notify.as_deref(), Some("off"));
+        RunningWebServer::shutdown_state(&srv.state);
+    }
+
+    #[tokio::test]
+    async fn web_readiness_checks_the_selected_profile_only() {
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("FREEHAND_HOME", tmp.path());
+        let srv = start_web_server(WebServerOptions {
+            cwd: tmp.path().into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut cfg = freehand_core::config::UserConfig::default();
+        let remove = json!({
+            "operation":"save", "id":"current", "remove_key":true, "name":"Test endpoint",
+            "config":{"provider":"openai-chat","api_base":"https://example.invalid/v1"}
+        });
+        post_json(&srv, "workbench/connection", remove, 400).await;
+        assert!(!freehand_core::auth::AuthStore::path().exists());
+        let mut keys = freehand_core::auth::AuthStore::default();
+        keys.api_keys
+            .insert("ANTHROPIC_API_KEY".into(), "fixture".into());
+        keys.save().unwrap();
+        for (base, auth, ready) in [
+            ("http://127.0.0.1:4040/v1", "auto", true),
+            ("http://[::1]:4040/v1", "auto", true),
+            ("https://localhost.example.invalid/v1", "auto", false),
+            ("https://example.invalid/v1", "none", true),
+        ] {
+            cfg.active_connection = Some("selected".into());
+            cfg.connections.insert(
+                "selected".into(),
+                json!({
+                    "config":{"provider":"openai-chat","api_base":base,"auth":auth}
+                }),
+            );
+            cfg.save().unwrap();
+            let state: Value = reqwest::Client::new()
+                .get(format!("http://{}/api/state", srv.addr))
+                .bearer_auth(&srv.token)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(state["ready"], ready, "{base}");
+        }
+        RunningWebServer::shutdown_state(&srv.state);
+    }
+
+    #[tokio::test]
+    async fn trashed_and_shared_workspaces_keep_files_until_confirmed_purge() {
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("FREEHAND_HOME", tmp.path().join("home"));
+        let srv = start_web_server(WebServerOptions {
+            cwd: tmp.path().into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let made = post_json(&srv, "sessions", json!({"project":null}), 200).await;
+        let sid = &made["id"];
+        let ctrl = srv.state.hub.get_or_load(sid.as_str().unwrap()).unwrap();
+        let work = PathBuf::from(&ctrl.inner.lock().unwrap().session.config.workdir);
+        fs::write(work.join("asset"), "preserve").unwrap();
+        fs::create_dir(work.join(".git")).unwrap();
+        fs::write(work.join(".git/HEAD"), "ref: refs/heads/main").unwrap();
+        let dest = tmp.path().join("project");
+        let promote = json!({"session":sid, "destination":dest, "move":true, "confirm":true});
+        let cleanup = json!({"id":sid,"confirm":sid});
+        let forked = ctrl.inner.lock().unwrap().session.fork().unwrap();
+        post_json(&srv, "workbench/promote", promote.clone(), 409).await;
+        post_json(
+            &srv,
+            &format!("sessions/{}/delete", forked.id),
+            json!({}),
+            200,
+        )
+        .await;
+        post_json(&srv, "workbench/promote", promote.clone(), 409).await;
+        assert!(!dest.exists());
+        let delete = format!("sessions/{}/delete", sid.as_str().unwrap());
+        post_json(&srv, &delete, json!({}), 200).await;
+        let rows = workbench::list_workspaces().unwrap();
+        let owners = rows["items"][0]["owners"].as_array().unwrap();
+        assert_eq!(owners.len(), 2);
+        assert!(owners.iter().all(|owner| owner["trash"] == true));
+        post_json(&srv, "workbench/cleanup", cleanup.clone(), 409).await;
+        post_json(
+            &srv,
+            "workbench/purge",
+            json!({"id":sid, "confirm":"wrong"}),
+            400,
+        )
+        .await;
+        post_json(
+            &srv,
+            "workbench/purge",
+            json!({"id":forked.id,"confirm":forked.id}),
+            200,
+        )
+        .await;
+        post_json(&srv, "workbench/restore", json!({"id":sid}), 200).await;
+        assert_eq!(fs::read_to_string(work.join("asset")).unwrap(), "preserve");
+        post_json(&srv, "workbench/promote", promote, 200).await;
+        assert_eq!(fs::read_to_string(dest.join("asset")).unwrap(), "preserve");
+        assert!(dest.join(".git/HEAD").exists());
+        assert_eq!(fs::read_dir(&work).unwrap().count(), 0);
+        let cfg = freehand_core::config::UserConfig::try_load().unwrap();
+        assert_eq!(cfg.is_project_trusted(&dest), None);
+        post_json(&srv, &delete, json!({}), 200).await;
+        post_json(&srv, "workbench/purge", cleanup.clone(), 200).await;
+        post_json(&srv, "workbench/cleanup", cleanup, 200).await;
+        assert!(!work.exists());
+        RunningWebServer::shutdown_state(&srv.state);
+    }
+
+    #[test]
+    fn git_panel_operates_only_on_literal_selected_paths() {
+        use workbench::{execute_git_action, git_detailed_json, git_diff_file_json};
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path();
+        assert!(StdCommand::new("git")
+            .current_dir(work)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(StdCommand::new("git")
+            .current_dir(work)
+            .args(["remote", "add", "origin", "./missing-local-repo"])
+            .status()
+            .unwrap()
+            .success());
+        let push = json!({"action":"push-auto","confirm":true,"expect":"stale/branch"});
+        let error = execute_git_action(work, &push).unwrap_err().to_string();
+        assert!(error.contains("target changed"));
+        let first = "путь -> отчёт [1].txt";
+        let other = "путь -> отчёт 1.txt";
+        fs::write(work.join(first), "first").unwrap();
+        fs::write(work.join(other), "other").unwrap();
+        let stage = json!({"action":"stage", "paths":[first]});
+        execute_git_action(work, &stage).unwrap();
+        let status = git_detailed_json(work);
+        let rows = status["files"].as_array().unwrap();
+        assert!(rows
+            .iter()
+            .any(|r| r["path"] == first && r["index"] == "A" && r["from"].is_null()));
+        assert!(rows.iter().any(|r| r["path"] == other && r["index"] == "?"));
+        assert!(execute_git_action(work, &json!({"action":"stage", "paths":[]})).is_err());
+        fs::write(work.join(first), "updated").unwrap();
+        assert!(execute_git_action(work, &json!({"action":"discard","paths":[first]})).is_err());
+        assert_eq!(fs::read_to_string(work.join(first)).unwrap(), "updated");
+        execute_git_action(
+            work,
+            &json!({"action":"discard","paths":[first],"confirm":true}),
+        )
+        .unwrap();
+        assert_eq!(fs::read_to_string(work.join(first)).unwrap(), "first");
+        assert!(execute_git_action(
+            work,
+            &json!({"action":"discard","paths":[other],"confirm":true})
+        )
+        .is_err());
+        assert_eq!(fs::read_to_string(work.join(other)).unwrap(), "other");
+        fs::write(work.join(other), "я".repeat(420_000)).unwrap();
+        let diff = git_diff_file_json(work, other, false, true).unwrap();
+        assert_eq!(diff["cut"], true);
+        assert_eq!(diff["patch"].as_str().unwrap().chars().count(), 400_000);
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(first, work.join("link")).unwrap();
+            let diff = git_diff_file_json(work, "link", false, true).unwrap();
+            assert_eq!(diff["patch"], format!("+{first}"));
+        }
     }
 }

@@ -92,27 +92,21 @@ fn strip_leading_context_block(text: &str) -> String {
     text.trim().to_string()
 }
 
-fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        Some("image/png")
-    } else if bytes.starts_with(b"\xff\xd8\xff") {
-        Some("image/jpeg")
-    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        Some("image/gif")
-    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        Some("image/webp")
-    } else {
-        None
+fn file_to_data_url(path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_EMBED_IMAGE_BYTES as u64 {
+        return None;
     }
+    let bytes = fs::read(path).ok()?;
+    image_to_data_url(&bytes)
 }
 
-fn file_to_data_url(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
+fn image_to_data_url(bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() || bytes.len() > MAX_EMBED_IMAGE_BYTES {
         return None;
     }
-    let mime = detect_image_mime(&bytes)?;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    let mime = crate::transcript::image_mime(bytes)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
     Some(format!("data:{mime};base64,{b64}"))
 }
 
@@ -123,7 +117,7 @@ fn collect_session_image_data_urls(session_dir: &Path) -> Vec<String> {
     let mut urls = Vec::new();
 
     let images_dir = session_dir.join("images");
-    if images_dir.is_dir() {
+    if fs::symlink_metadata(&images_dir).is_ok_and(|m| m.is_dir()) {
         if let Ok(entries) = fs::read_dir(&images_dir) {
             let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
             paths.sort();
@@ -149,20 +143,9 @@ fn collect_session_image_data_urls(session_dir: &Path) -> Vec<String> {
                 .or_else(|| doc.as_array());
             if let Some(items) = arr {
                 for item in items {
-                    extract_data_urls_from_item(item, &blobs_dir, &mut urls);
-                }
-            }
-        }
-    }
-
-    // Fallback: any blobs directly inside image-blobs/ if transcript was compacted
-    if urls.is_empty() && blobs_dir.is_dir() {
-        if let Ok(entries) = fs::read_dir(&blobs_dir) {
-            let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-            paths.sort();
-            for p in paths {
-                if let Some(u) = file_to_data_url(&p) {
-                    urls.push(u);
+                    if item["role"] == "user" {
+                        extract_data_urls_from_item(&item["content"], &blobs_dir, &mut urls);
+                    }
                 }
             }
         }
@@ -226,7 +209,8 @@ fn resolve_stored_image_ref(url_or_ref: &str, blobs_dir: &Path) -> Option<String
         return Some(url_or_ref.to_string());
     }
     if let Some(hash) = url_or_ref.strip_prefix("freehand-image:") {
-        return file_to_data_url(&blobs_dir.join(hash));
+        let bytes = crate::transcript::verified_image_blob(blobs_dir, hash)?;
+        return image_to_data_url(&bytes);
     }
     let p = Path::new(url_or_ref.strip_prefix("file://").unwrap_or(url_or_ref));
     if p.is_file() {

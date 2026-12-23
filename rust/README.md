@@ -1,10 +1,17 @@
-# Freehand — Full 1:1 Rust + Ratatui + Axum + Tauri v2 Rewrite (`rust/`)
+# Freehand Rust Edition
 
-> *"Rewrite it in Rust"* — complete feature-parity port (**~36.8K lines of Rust**, `0` warnings, `31/31` unit & integration tests) of [Microsoft Freehand](https://github.com/microsoft/FreeHand), preserving 100% of Freehand's **Bitter Lesson** architecture (~200-word runtime prompt, a single `bash` tool, model-edited `transcript.json`, post-turn token/cost/time meter, and shadow-git `/undo`) while replacing `Python + rich/prompt_toolkit + ThreadingHTTPServer + Electron 45` with a single native Rust workspace.
+Версия Freehand на Rust включает CLI, терминальный интерфейс Ratatui, веб-сервер Axum и приложение Tauri для macOS.
+[Релизы для Apple Silicon](https://github.com/Sinka-ai/FreeHand/releases/latest) содержат DMG, PKG, ZIP, архив CLI
+и контрольные суммы SHA-256. Собирать из корня каталога `rust/`, сохраняя исходные каталоги репозитория.
+Интерфейс и ресурсы входят в бинарные файлы во время сборки.
+
+Профиль и сеансы по умолчанию общие с [исходным Freehand](https://github.com/microsoft/FreeHand).
+Для отдельного профиля задайте `FREEHAND_HOME`. Веб-интерфейс запрашивает доверие при первом сообщении
+в новой папке. CLI учитывает этот выбор при загрузке инструкций проекта.
 
 ---
 
-## Workspace Architecture & Full Parity Matrix
+## Workspace Architecture
 
 ```text
 rust/
@@ -19,7 +26,7 @@ rust/
     └── freehand-desktop/       # Native Tauri v2 desktop app (Freehand.app, ~20 MB): floating notice card + chime, Dock badge, QuickLook thumbnails, Finder drag-and-drop, dynamic menus
 ```
 
-### Feature Parity Checklist
+### Features
 - **Core Runtime (`freehand-core`)**:
   - Original 7-line `prompt.md` + `<context>` block (`AGENTS.md`, `CLAUDE.md`, `SKILL.md` frontmatter, MCP server notes).
   - Single `bash` tool (`bash.rs`): process groups (`setpgid`/`killpg`), file-backed `stdout`/`stderr` (detached `nohup ... &` jobs return without pipe hangs), live file-tail streaming, 2-stage middle truncation (`4 MB` byte cap + `40K` char cap).
@@ -59,7 +66,7 @@ rust/
 
 ---
 
-## Real Benchmarks: Python vs Full-Parity Rust (Apple Silicon, macOS `aarch64`)
+## Real Benchmarks: Python vs Rust (Apple Silicon, macOS `aarch64`)
 
 Reproduce anytime with `./.venv/bin/python rust/scripts/bench_vs_python.py`:
 
@@ -81,11 +88,12 @@ Reproduce anytime with `./.venv/bin/python rust/scripts/bench_vs_python.py`:
 ```bash
 cd rust
 
-# Run all 31 unit & integration tests with warnings denied
-RUSTFLAGS="-D warnings" cargo test --workspace
+# Локальные тесты и статический анализ без подключения к реальным моделям
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
 
 # Build optimized release binaries (`freehand` + `freehand-desktop`)
-cargo build --release --workspace
+cargo build --release --locked --workspace
 
 # Interactive 60fps Ratatui TUI
 ./target/release/freehand
@@ -99,4 +107,8 @@ cargo build --release --workspace
 # Package & open native macOS Tauri v2 Desktop App (`Freehand.app`)
 ./scripts/bundle_macos_app.sh
 open ./target/release/bundle/macos/Freehand.app
+
+# Полный набор дистрибутивов для текущей архитектуры macOS
+./scripts/build_macos_release.sh
+(cd target/release/macos-dist && shasum -a 256 -c SHA256SUMS.txt)
 ```

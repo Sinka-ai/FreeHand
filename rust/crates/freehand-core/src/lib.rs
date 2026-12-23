@@ -337,6 +337,10 @@ mod tests {
 
         let revoked_count = Arc::new(AtomicUsize::new(0));
         let rev_clone = Arc::clone(&revoked_count);
+        let nonce = Arc::new(OnceLock::<String>::new());
+        let nonce_server = Arc::clone(&nonce);
+        let grants = Arc::new(AtomicUsize::new(0));
+        let grants_server = Arc::clone(&grants);
         let issuer_clone = issuer.clone();
 
         tokio::spawn(async move {
@@ -346,6 +350,8 @@ mod tests {
                 };
                 let iss = issuer_clone.clone();
                 let rc = Arc::clone(&rev_clone);
+                let nonce = Arc::clone(&nonce_server);
+                let grants = Arc::clone(&grants_server);
                 tokio::spawn(async move {
                     let mut buf = vec![0u8; 16_384];
                     let n = sock.read(&mut buf).await.unwrap_or(0);
@@ -361,10 +367,12 @@ mod tests {
                         .to_string()
                     } else if path.contains("/oauth/token") {
                         let header = b64url_nopad(br#"{"alg":"none","typ":"JWT"}"#);
+                        grants.fetch_add(1, Ordering::SeqCst);
                         let exp = chrono::Utc::now().timestamp() + 3600;
                         let claims = b64url_nopad(
                             json!({
                                 "iss": iss,
+                                "nonce": nonce.get().unwrap(),
                                 "sub": "user_sub_42",
                                 "aud": "issued_client_abc",
                                 "email": "dev@example.com",
@@ -375,8 +383,8 @@ mod tests {
                         );
                         let id_token = format!("{header}.{claims}.sig");
                         json!({
-                            "access_token": "at_secret_123",
-                            "refresh_token": "rt_secret_456",
+                            "access_token": uuid::Uuid::new_v4().to_string(),
+                            "refresh_token": uuid::Uuid::new_v4().to_string(),
                             "id_token": id_token,
                             "expires_in": 3600,
                             "scope": "openid profile email offline_access chatgpt.tokens.use.direct"
@@ -416,6 +424,8 @@ mod tests {
             Some("S256")
         );
 
+        nonce.set(auth_q["nonce"].clone()).unwrap();
+
         // Simulate browser redirect hitting loopback callback
         let cb_url = format!(
             "{}?code=test_auth_code&state={}&client_id=issued_client_abc",
@@ -436,8 +446,22 @@ mod tests {
         let saved_store = AuthStore::load();
         assert_eq!(saved_store.active.as_deref(), Some("user_sub_42"));
 
+        let mut stale = saved_store;
+        stale.accounts.get_mut("user_sub_42").unwrap().expires_at = 1.0;
+        stale.save().unwrap();
+        let account = stale.active_account().unwrap();
+        let (first, second) = tokio::join!(
+            crate::oauth::refresh_chatgpt_oauth_account(account),
+            crate::oauth::refresh_chatgpt_oauth_account(account)
+        );
+        let rotated = first.unwrap();
+        assert!(rotated == second.unwrap());
+        assert!(rotated != account.access_token);
+        assert_eq!(grants.load(Ordering::SeqCst), 2);
+
         let revoked = logout_chatgpt_oauth(false).await.unwrap();
         assert!(revoked);
+        assert!(AuthStore::load().active_account().is_none());
         assert_eq!(revoked_count.load(Ordering::SeqCst), 1);
         std::env::remove_var("FREEHAND_AUTH_BASE");
     }
@@ -1346,5 +1370,266 @@ for raw in sys.stdin:
         assert_eq!(hist[1]["type"], "tool");
         assert_eq!(hist[1]["args"]["command"], "ls -la");
         assert_eq!(hist[1]["output"], "README.md\nCargo.toml\n");
+    }
+
+    #[tokio::test]
+    async fn review_session_selection_and_trash_are_lossless() {
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("FREEHAND_HOME", tmp.path());
+        let root = crate::session::sessions_root();
+        for id in ["same-a", "same-b"] {
+            fs::create_dir(root.join(id)).unwrap();
+            fs::write(root.join(id).join("config.json"), "{}").unwrap();
+        }
+        assert!(SessionHandle::load_by_id_or_prefix("same-").is_err());
+        assert_eq!(
+            SessionHandle::load_by_id_or_prefix("same-a").unwrap().id,
+            "same-a"
+        );
+        assert!(SessionHandle::load_by_id_or_prefix("..").is_err());
+        assert!(SessionHandle::load_by_id_or_prefix("").is_err());
+        assert!(trash_session("same-a/../same-b").is_err());
+        trash_session("same-a").unwrap();
+        fs::create_dir(root.join("same-a")).unwrap();
+        assert!(crate::session::restore_trashed_session("same-a").is_err());
+        let trash = tmp.path().join("trash/same-a");
+        assert!(trash.join(".trashed-at").is_file());
+        assert!(trash_session("same-a").is_err());
+        assert!(trash.join("config.json").exists());
+        fs::remove_dir(root.join("same-a")).unwrap();
+        crate::session::restore_trashed_session("same-a").unwrap();
+        assert!(!root.join("same-a/.trashed-at").exists());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(root.join("same-a"), root.join("alias")).unwrap();
+            assert!(SessionHandle::load_by_id_or_prefix("alias").is_err());
+            assert!(trash_session("alias").is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn review_profile_overrides_are_scoped_to_the_requested_service() {
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("FREEHAND_HOME", tmp.path());
+        fs::write(
+            tmp.path().join("config.json"),
+            json!({
+                "provider": "openai-chat", "api_base": "https://example.invalid/v1",
+                "model": "private-model", "api_key_env": "PROFILE_KEY",
+                "auth": "api_key", "request_extra": {"local":true}
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let create = |base: Option<&str>, provider: Option<&str>, key: Option<&str>| {
+            SessionHandle::create(CreateSessionOpts {
+                no_project: true,
+                provider: provider.map(str::to_owned),
+                api_base: base.map(str::to_owned),
+                api_key_env: key.map(str::to_owned),
+                ..Default::default()
+            })
+            .unwrap()
+            .config
+        };
+        let custom = create(Some("http://127.0.0.1:1234/v1"), None, None);
+        assert!(custom.api_key_env.is_none());
+        assert!(!custom.extra.contains_key("request_extra"));
+        assert_eq!(custom.provider, "openai-chat");
+        assert_ne!(custom.model, "private-model");
+        let same = create(Some("https://example.invalid/v1/"), None, None);
+        assert_eq!(same.api_key_env.as_deref(), Some("PROFILE_KEY"));
+        assert_eq!(same.model, "private-model");
+        let other = create(None, Some("anthropic"), Some("EXPLICIT_KEY"));
+        assert_eq!(other.api_base, "https://api.anthropic.com");
+        assert_eq!(other.api_key_env.as_deref(), Some("EXPLICIT_KEY"));
+        assert_eq!(other.auth, "auto");
+    }
+
+    #[test]
+    fn review_transcript_recovery_never_replaces_unreadable_history_with_empty_items() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = TranscriptManager::transcript_path(tmp.path());
+        let backup = TranscriptManager::last_good_path(tmp.path());
+        fs::write(&t, b"{broken").unwrap();
+        assert!(TranscriptManager::load_or_init(tmp.path()).is_err());
+        assert_eq!(fs::read(&t).unwrap(), b"{broken");
+        fs::write(&backup, b"broken too").unwrap();
+        assert!(TranscriptManager::load_or_init(tmp.path()).is_err());
+        assert_eq!(fs::read(&backup).unwrap(), b"broken too");
+        fs::write(&backup, r#"[{"role":"user","content":"верни меня"}]"#).unwrap();
+        for _ in 0..2 {
+            let tm = TranscriptManager::load_or_init(tmp.path()).unwrap();
+            assert_eq!(tm.items[0]["content"], "верни меня");
+            fs::remove_file(&t).unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn review_partial_indexes_are_preserved_on_resume() {
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("FREEHAND_HOME", tmp.path());
+        let session = SessionHandle::create(CreateSessionOpts {
+            no_project: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let idx = session.dir.join("messages.json");
+        fs::write(&idx, "[{").unwrap();
+        assert!(session.append_message_index(0, None, "more").is_err());
+        assert_eq!(fs::read_to_string(&idx).unwrap(), "[{");
+        let snapshots = SnapshotManager::new(
+            Path::new(&session.config.workdir),
+            &session.dir,
+            &session.id,
+        );
+        let snap_idx = snapshots.snapshots_json_path();
+        fs::write(&snap_idx, "[{").unwrap();
+        assert!(snapshots.checkpoint("more").is_err());
+        assert_eq!(fs::read_to_string(&snap_idx).unwrap(), "[{");
+        fs::write(session.dir.join("config.json"), "{bad").unwrap();
+        assert!(SessionHandle::load_dir(&session.dir).is_err());
+    }
+
+    #[tokio::test]
+    async fn review_incomplete_turn_and_manual_changes_are_never_claimed_by_undo() {
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("FREEHAND_HOME", tmp.path().join("home"));
+        let work = tmp.path().join("project");
+        fs::create_dir_all(&work).unwrap();
+        let file = work.join("документ\t1.txt");
+        fs::write(&file, "original\n").unwrap();
+        let snaps = SnapshotManager::new(&work, &tmp.path().join("session"), "test");
+        let cp = snaps.checkpoint("first").unwrap().unwrap();
+        fs::write(&file, "changed\n").unwrap();
+        assert!(snaps.rewind_preview_commit(&cp.commit).is_err());
+        assert!(snaps.undo(false).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "changed\n");
+        snaps.finish_checkpoint().unwrap();
+        let diff = snaps.diff_commits(None, None).unwrap();
+        assert_eq!(diff.files[0].path, "документ\t1.txt");
+        assert_eq!(diff.files[0].added, 1);
+        fs::write(&file, "manual\n").unwrap();
+        assert!(snaps
+            .revert_specific_files(&[diff.files[0].path.clone()])
+            .is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), "manual\n");
+        snaps.undo(true).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "original\n");
+        snaps.put_back().unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), "manual\n");
+    }
+
+    #[test]
+    fn bundled_model_icons_are_resolvable_offline() {
+        use crate::config::{lookup_model_icon_slug, lookup_model_svg};
+        for (model, expected) in [
+            ("openrouter/anthropic/claude-opus-4.5", "claude-color"),
+            ("gpt-4.1", "openai"),
+            ("GEMINI_2.5_PRO", "gemini-color"),
+            ("deepseek-reasoner", "deepseek-color"),
+            ("acme-gpt-6.1-sol", "openai"),
+        ] {
+            let slug = lookup_model_icon_slug(model).unwrap();
+            assert_eq!(slug, expected, "{model}");
+            assert!(lookup_model_svg(&slug).unwrap().starts_with("<svg"));
+        }
+        assert!(lookup_model_icon_slug("nobody-1").is_none());
+        assert!(lookup_model_svg("anthropic").is_some());
+        assert!(lookup_model_svg("missing").is_none());
+    }
+
+    #[tokio::test]
+    async fn gc_keeps_traces_when_session_inventory_is_unavailable_and_ignores_non_logs() {
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        std::env::set_var("FREEHAND_HOME", home);
+        fs::write(home.join("sessions"), "unavailable").unwrap();
+        fs::create_dir_all(home.join("trace/session-1")).unwrap();
+        fs::create_dir_all(home.join("web.log.3")).unwrap();
+        fs::write(home.join("web.log.notes"), "user data").unwrap();
+        fs::write(home.join("web.log.1"), "rotated log").unwrap();
+        let report = run_garbage_collection(1, false);
+        assert!(report
+            .actions
+            .iter()
+            .any(|a| a.category == "trace" && a.skipped_reason.is_some()));
+        assert!(home.join("trace/session-1").exists());
+        assert!(home.join("web.log.3").is_dir());
+        assert!(home.join("web.log.notes").is_file());
+        assert!(!home.join("web.log.1").exists());
+    }
+
+    #[test]
+    fn images_follow_session_workdir_and_survive_source_deletion_without_touching_other_fields() {
+        let tmp = tempfile::tempdir().unwrap();
+        let image = tmp.path().join("photo 1.png");
+        let png = include_bytes!("../../../../desktop/build/icon.png");
+        fs::write(&image, png).unwrap();
+        let mut tm = TranscriptManager::load_or_init(tmp.path()).unwrap();
+        let original = json!({"role":"assistant", "content":[{"type":"input_image", "image_url":"photo 1.png"}]});
+        tm.items.push(original.clone());
+        tm.items.push(json!({"role":"user", "content":[
+            {"type":"input_image", "image_url":"photo 1.png"},
+            {"type":"image_url", "image_url":{"url":"photo 1.png"}},
+            {"type":"image", "source":{"type":"url","url":url::Url::from_file_path(&image).unwrap().as_str()}}
+        ]}));
+        tm.save(true).unwrap();
+        assert_eq!(tm.items[0], original);
+        let reference = tm.items[1]["content"][0]["image_url"].as_str().unwrap();
+        let digest = reference.strip_prefix("freehand-image:").unwrap();
+        fs::remove_file(&image).unwrap();
+        let wire = tm.materialize_for_wire();
+        let content = &wire[1]["content"];
+        assert!(content[0]["image_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/png;base64,"));
+        assert_eq!(content[1]["image_url"]["url"], content[0]["image_url"]);
+        assert_eq!(content[2]["source"]["type"], "base64");
+        fs::write(tmp.path().join("image-blobs").join(digest), b"corrupted").unwrap();
+        assert_eq!(tm.materialize_for_wire()[1], tm.items[1]);
+    }
+
+    #[tokio::test]
+    async fn concurrent_session_changes_are_refused_and_file_restore_checks_overlapping_turns() {
+        let _guard = env_lock().lock().await;
+        let home = tempfile::tempdir().unwrap();
+        std::env::set_var("FREEHAND_HOME", home.path());
+        let work = home.path().join("project");
+        fs::create_dir(&work).unwrap();
+        let create = || {
+            SessionHandle::create(CreateSessionOpts {
+                cwd: Some(work.clone()),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let first = create();
+        let second = create();
+        let lock = crate::session::lock_session(&first.dir).unwrap();
+        assert!(trash_session(&first.id).is_err());
+        assert!(first.fork().is_err());
+        assert!(first.dir.exists());
+        drop(lock);
+        let a = SnapshotManager::new(&work, &first.dir, &first.id);
+        let b = SnapshotManager::new(&work, &second.dir, &second.id);
+        a.checkpoint("a").unwrap();
+        b.checkpoint("b").unwrap();
+        fs::write(work.join("manual"), "keep").unwrap();
+        a.finish_checkpoint().unwrap();
+        b.finish_checkpoint().unwrap();
+        assert!(a
+            .undo(true)
+            .unwrap_err()
+            .to_string()
+            .contains("Another session"));
+        assert_eq!(fs::read_to_string(work.join("manual")).unwrap(), "keep");
+        assert_eq!(a.load_entries().len(), 1);
     }
 }

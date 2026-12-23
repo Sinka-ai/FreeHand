@@ -59,6 +59,7 @@ pub struct ControllerInner {
     pub seq: u64,
     pub ring: VecDeque<SequencedEvent>,
     pub queue: VecDeque<QueuedMessage>,
+    live_steers: VecDeque<QueuedMessage>,
     pub cancel: Option<CancellationToken>,
     pub doing: Option<Value>,
     pub retry: Option<Value>,
@@ -104,6 +105,7 @@ impl SessionController {
                 seq: 0,
                 ring: VecDeque::with_capacity(RING_BUFFER_MAX),
                 queue: VecDeque::new(),
+                live_steers: VecDeque::new(),
                 cancel: None,
                 doing: None,
                 retry: None,
@@ -182,131 +184,120 @@ impl SessionController {
         image_data_urls: Vec<String>,
         new_images_to_persist: Vec<(String, Vec<u8>)>,
     ) -> &'static str {
-        enum Dispatch {
-            StartTurn,
-            LiveSteered { text: String },
-            Queued,
-        }
-
-        let dispatch = {
+        let queued = {
             let mut guard = self.inner.lock().unwrap();
-            if guard.busy {
-                // Live mid-turn steering over attached steer channel when supported!
-                if mode == "steer" && image_data_urls.is_empty() {
-                    if let Some(ref tx) = guard.steer_tx {
-                        if tx.send(text.clone()).is_ok() {
-                            guard.session.append_journal(
-                                "user",
-                                guard.session.meta.turn,
-                                json!({
-                                    "text": text,
-                                    "images": 0,
-                                    "queued": true,
-                                }),
-                            );
-                            Dispatch::LiveSteered { text }
-                        } else {
-                            guard.steer_tx = None;
-                            let qmsg = QueuedMessage {
-                                id: uuid::Uuid::new_v4().simple().to_string(),
-                                text,
-                                mode,
-                                image_data_urls,
-                                attachments: Vec::new(),
-                                pending_raw_images: Vec::new(),
-                            };
-                            guard.queue.push_back(qmsg);
-                            Dispatch::Queued
-                        }
-                    } else {
-                        let qmsg = QueuedMessage {
-                            id: uuid::Uuid::new_v4().simple().to_string(),
-                            text,
-                            mode,
-                            image_data_urls,
-                            attachments: Vec::new(),
-                            pending_raw_images: Vec::new(),
-                        };
-                        guard.queue.push_back(qmsg);
-                        Dispatch::Queued
+            let busy = guard.busy;
+            let mut msg = QueuedMessage {
+                id: uuid::Uuid::new_v4().simple().to_string(),
+                text,
+                mode,
+                image_data_urls,
+                attachments: Vec::new(),
+                pending_raw_images: Vec::new(),
+            };
+            if busy {
+                let queue_dir = guard.session.dir.join(".state").join("queue");
+                for (name, bytes) in new_images_to_persist {
+                    if let Ok(picture) = store_session_image(&queue_dir, &bytes) {
+                        msg.attachments
+                            .push(json!({ "name": name, "picture": picture }));
                     }
+                    msg.pending_raw_images.push(bytes);
+                }
+                if msg.mode == "steer"
+                    && msg.image_data_urls.is_empty()
+                    && guard
+                        .steer_tx
+                        .as_ref()
+                        .is_some_and(|tx| tx.send(msg.text.clone()).is_ok())
+                {
+                    guard.live_steers.push_back(msg);
                 } else {
-                    let queue_dir = guard.session.dir.join(".state").join("queue");
-                    let mut attachments = Vec::new();
-                    let mut pending_raw = Vec::new();
-                    for (orig_name, bytes) in new_images_to_persist {
-                        if let Ok(pic_name) = store_session_image(&queue_dir, &bytes) {
-                            attachments.push(json!({
-                                "name": orig_name,
-                                "picture": pic_name,
-                            }));
-                        }
-                        pending_raw.push(bytes);
-                    }
-                    let qmsg = QueuedMessage {
-                        id: uuid::Uuid::new_v4().simple().to_string(),
-                        text,
-                        mode,
-                        image_data_urls,
-                        attachments,
-                        pending_raw_images: pending_raw,
-                    };
-                    guard.queue.push_back(qmsg);
-                    Dispatch::Queued
+                    guard.queue.push_back(msg);
                 }
             } else {
                 if let Some(tok) = guard.suggestion_cancel.take() {
                     tok.cancel();
                 }
                 guard.suggestion_turn = None;
-
-                for (_orig_name, bytes) in &new_images_to_persist {
+                for (_, bytes) in &new_images_to_persist {
                     let _ = store_session_image(&guard.session.dir, bytes);
                 }
-
-                let qmsg = QueuedMessage {
-                    id: uuid::Uuid::new_v4().simple().to_string(),
-                    text,
-                    mode,
-                    image_data_urls,
-                    attachments: Vec::new(),
-                    pending_raw_images: Vec::new(),
-                };
-                guard.queue.push_back(qmsg);
+                guard.queue.push_back(msg);
                 guard.busy = true;
                 guard.stopping = false;
                 guard.since = now_unix();
-                Dispatch::StartTurn
             }
+            busy
         };
+        if queued {
+            self.emit(json!({ "type": "queue_changed", "state": self.state_json() }));
+            "queued"
+        } else {
+            let this = Arc::clone(self);
+            tokio::spawn(async move {
+                this.run_worker_loop().await;
+            });
+            "started"
+        }
+    }
 
-        match dispatch {
-            Dispatch::LiveSteered { text } => {
-                self.emit(json!({
-                    "type": "user",
-                    "text": text,
-                    "queued": true,
-                    "images": 0,
-                    "pictures": [],
-                }));
-                "queued"
+    fn finish_steering(&self, agent: &mut Agent) {
+        let delivered = {
+            let mut g = self.inner.lock().unwrap();
+            g.steer_tx = None;
+            let unread = agent.take_pending_steers().len();
+            let mut sent = std::mem::take(&mut g.live_steers);
+            // After transport fallback or a late send, unread messages still need their own turn.
+            for msg in sent
+                .split_off(sent.len().saturating_sub(unread))
+                .into_iter()
+                .rev()
+            {
+                g.queue.push_front(msg);
             }
-            Dispatch::Queued => {
-                let st = self.state_json();
-                self.emit(json!({
-                    "type": "queue_changed",
-                    "state": st,
-                }));
-                "queued"
-            }
-            Dispatch::StartTurn => {
-                let this = Arc::clone(self);
-                tokio::spawn(async move {
-                    this.run_worker_loop().await;
-                });
-                "started"
+            sent
+        };
+        for msg in delivered {
+            let event = json!({
+                "text": msg.text, "images": 0, "queued": true, "queue_id": msg.id,
+            });
+            agent
+                .session
+                .append_journal("user", agent.session.meta.turn, event.clone());
+            let mut payload = event;
+            payload["type"] = json!("user");
+            self.emit(payload);
+        }
+    }
+
+    fn return_waiting(&self) {
+        let waiting = {
+            let mut g = self.inner.lock().unwrap();
+            g.busy = false;
+            g.stopping = false;
+            g.steer_tx = None;
+            g.cancel = None;
+            std::mem::take(&mut g.queue)
+        };
+        if waiting.is_empty() {
+            return;
+        }
+        let mut texts = Vec::new();
+        let mut images = Vec::new();
+        for msg in waiting {
+            texts.push(msg.text);
+            for (i, url) in msg.image_data_urls.iter().enumerate() {
+                let data = url.split_once(',').map_or(url.as_str(), |(_, raw)| raw);
+                let name = msg
+                    .attachments
+                    .get(i)
+                    .and_then(|v| v["name"].as_str())
+                    .unwrap_or("image");
+                images.push(json!({ "name": name, "url": url, "data": data }));
             }
         }
+        self.emit(json!({ "type": "returned", "texts": texts, "images": images }));
     }
 
     async fn run_worker_loop(self: Arc<Self>) {
@@ -358,15 +349,12 @@ impl SessionController {
                 Ok(a) => a,
                 Err(e) => {
                     last_problem = Some(e.to_string());
-                    let mut guard = self.inner.lock().unwrap();
-                    guard.busy = false;
-                    guard.cancel = None;
-                    guard.steer_tx = None;
+                    self.inner.lock().unwrap().queue.push_front(msg);
+                    self.return_waiting();
                     break;
                 }
             };
 
-            // Attach live mid-turn steering channel when WebSocket Responses steering is active!
             let steer_tx = agent.attach_steer_channel();
             let ws_steerable = should_use_ws_responses(&agent.session.config, true, false);
             {
@@ -394,10 +382,12 @@ impl SessionController {
                 .await;
 
             let _ = relay.await;
+            self.finish_steering(&mut agent);
 
             {
                 let mut guard = self.inner.lock().unwrap();
-                guard.session = agent.session;
+                guard.session =
+                    SessionHandle::load_dir(&agent.session.dir).unwrap_or(agent.session);
                 guard.steer_tx = None;
                 guard.doing = None;
                 guard.said.clear();
@@ -412,10 +402,11 @@ impl SessionController {
                     "summary": err.to_string(),
                     "state": st,
                 }));
-                let mut guard = self.inner.lock().unwrap();
-                guard.busy = false;
-                guard.cancel = None;
-                guard.steer_tx = None;
+                self.return_waiting();
+                break;
+            }
+            if turn_res.is_ok_and(|turn| !matches!(turn.status.as_str(), "done" | "replied")) {
+                self.return_waiting();
                 break;
             }
         }
@@ -1075,10 +1066,9 @@ pub fn build_controller_state(inner: &ControllerInner) -> Value {
         s.config.extra.get("gateway"),
     );
 
-    let queued_texts: Vec<String> = inner.queue.iter().map(|q| q.text.clone()).collect();
-    let queued_msgs: Vec<Value> = inner
-        .queue
-        .iter()
+    let waiting = inner.live_steers.iter().chain(&inner.queue);
+    let queued_texts: Vec<String> = waiting.clone().map(|q| q.text.clone()).collect();
+    let queued_msgs: Vec<Value> = waiting
         .map(|q| {
             json!({
                 "id": q.id,
@@ -1190,7 +1180,7 @@ pub fn is_valid_picture_filename(name: &str) -> bool {
     let Some((stem, ext)) = name.split_once('.') else {
         return false;
     };
-    stem.len() == 4
+    (4..=10).contains(&stem.len())
         && stem.chars().all(|c| c.is_ascii_digit())
         && matches!(ext, "png" | "jpg" | "gif" | "webp")
 }
@@ -1222,7 +1212,8 @@ pub fn decode_base64_image_payload(raw: &str) -> anyhow::Result<(Vec<u8>, String
         .filter(|c| !c.is_ascii_whitespace())
         .collect();
     let bytes = base64::engine::general_purpose::STANDARD.decode(&clean_b64)?;
-    let (_, mime) = detect_image_ext_and_mime(&bytes).unwrap_or((".png", "image/png"));
+    let (_, mime) = detect_image_ext_and_mime(&bytes)
+        .ok_or_else(|| anyhow::anyhow!("Unsupported image format"))?;
     let data_url = format!(
         "data:{mime};base64,{}",
         base64::engine::general_purpose::STANDARD.encode(&bytes)
@@ -1232,8 +1223,12 @@ pub fn decode_base64_image_payload(raw: &str) -> anyhow::Result<(Vec<u8>, String
 
 pub fn store_session_image(base_folder: &Path, bytes: &[u8]) -> anyhow::Result<String> {
     let images_dir = base_folder.join("images");
+    let (ext, _) = detect_image_ext_and_mime(bytes)
+        .ok_or_else(|| anyhow::anyhow!("Unsupported image format"))?;
     fs::create_dir_all(&images_dir)?;
-    let (ext, _) = detect_image_ext_and_mime(bytes).unwrap_or((".png", "image/png"));
+    if !fs::symlink_metadata(&images_dir)?.is_dir() {
+        anyhow::bail!("Invalid image storage directory");
+    }
 
     let mut max_num = 0u32;
     if let Ok(rd) = fs::read_dir(&images_dir) {
@@ -1248,7 +1243,9 @@ pub fn store_session_image(base_folder: &Path, bytes: &[u8]) -> anyhow::Result<S
         }
     }
 
-    let mut number = max_num + 1;
+    let mut number = max_num
+        .checked_add(1)
+        .ok_or_else(|| anyhow::anyhow!("Too many images"))?;
     loop {
         let fname = format!("{number:04}{ext}");
         let fpath = images_dir.join(&fname);
@@ -1258,7 +1255,9 @@ pub fn store_session_image(base_folder: &Path, bytes: &[u8]) -> anyhow::Result<S
                 return Ok(fname);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                number += 1;
+                number = number
+                    .checked_add(1)
+                    .ok_or_else(|| anyhow::anyhow!("Too many images"))?;
             }
             Err(e) => return Err(e.into()),
         }
@@ -1788,6 +1787,9 @@ impl ControllerHub {
             return Ok(Arc::clone(existing));
         }
         let handle = SessionHandle::load_by_id_or_prefix(sid)?;
+        if handle.id != sid {
+            anyhow::bail!("Session not found");
+        }
         let real_id = handle.id.clone();
         if let Some(existing) = map.get(&real_id) {
             return Ok(Arc::clone(existing));
@@ -1839,5 +1841,42 @@ impl ControllerHub {
             }
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unread_steering_is_requeued_in_order_and_returned_on_interruption() {
+        let _guard = crate::tests::env_lock().lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("FREEHAND_HOME", dir.path().join("home"));
+        let handle = SessionHandle::create(freehand_core::session::CreateSessionOpts {
+            no_project: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut agent = Agent::new(handle.clone()).unwrap();
+        let ctrl = SessionController::new(handle);
+        {
+            let mut g = ctrl.inner.lock().unwrap();
+            g.busy = true;
+            g.steer_tx = Some(agent.attach_steer_channel());
+        }
+        for text in ["first", "second"] {
+            ctrl.send_or_queue(text.into(), "steer".into(), vec![]);
+        }
+        ctrl.send_or_queue("third".into(), "queue".into(), vec![]);
+        ctrl.finish_steering(&mut agent);
+        let expected = json!(["first", "second", "third"]);
+        assert_eq!(ctrl.state_json()["queued"], expected);
+        let mut events = ctrl.broadcast_tx.subscribe();
+        ctrl.return_waiting();
+        let returned = events.try_recv().unwrap().payload;
+        assert_eq!(returned["type"], "returned");
+        assert_eq!(returned["texts"], expected);
+        assert_eq!(ctrl.state_json()["queued"], json!([]));
     }
 }

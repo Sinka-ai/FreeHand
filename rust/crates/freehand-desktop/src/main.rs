@@ -3,6 +3,7 @@
 use base64::Engine;
 use freehand_core::config::{freehand_home, write_atomic_0600};
 use freehand_web::routes::AppState;
+use freehand_web::sqlite_state::WorkbenchStateStore;
 use freehand_web::workbench::DesktopBridge;
 use freehand_web::{start_web_server, WebServerOptions};
 use serde::{Deserialize, Serialize};
@@ -311,14 +312,13 @@ impl TauriDesktopBridge {
     }
 
     fn save_recovery_changes(&self, changes: &Map<String, Value>) -> Result<(), String> {
-        let mut rec = self.recovery.lock().unwrap();
+        let mut current = self.recovery.lock().unwrap();
+        let mut rec = current.clone();
         for (key, value) in changes {
             if !is_allowed_recovery_key(key) || key.len() > 200 {
                 return Err("Invalid UI preference key".to_string());
             }
-            if value.is_null() {
-                rec.remove(key);
-            } else if let Some(incoming_obj) = value.as_object() {
+            if let Some(incoming_obj) = value.as_object() {
                 let mut merged = rec
                     .get(key)
                     .and_then(|existing| existing.as_object())
@@ -332,11 +332,12 @@ impl TauriDesktopBridge {
                 rec.insert(key.clone(), value.clone());
             }
         }
-        let bytes = serde_json::to_vec(&*rec).map_err(|e| e.to_string())?;
+        let bytes = serde_json::to_vec(&rec).map_err(|e| e.to_string())?;
         if bytes.len() > 96_000_000 {
             return Err("Draft recovery storage exceeds 96 MB".to_string());
         }
         write_atomic_0600(&self.recovery_path, &bytes).map_err(|e| e.to_string())?;
+        *current = rec;
         Ok(())
     }
 
@@ -367,31 +368,20 @@ impl TauriDesktopBridge {
         }
     }
 
-    fn replay_recovery_into(&self, srv_state: &AppState) {
-        let disk_map: Map<String, Value> = fs::read_to_string(&self.recovery_path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
-        let snapshot = {
-            let mut rec = self.recovery.lock().unwrap();
-            for (k, v) in disk_map {
-                if is_allowed_recovery_key(&k) && k.len() <= 200 && !rec.contains_key(&k) {
-                    rec.insert(k, v);
-                }
-            }
-            rec.clone()
-        };
-        if !snapshot.is_empty() {
-            srv_state
-                .workbench_state
-                .apply_changes(&snapshot, None, None);
+    fn replay_recovery_into(&self, store: &WorkbenchStateStore) {
+        let snapshot = self.recovery.lock().unwrap().clone();
+        if !snapshot.is_empty() && store.try_apply_changes(&snapshot, None, None).is_ok() {
             self.ack_recovery_changes(&snapshot);
         }
     }
 }
 
 fn is_allowed_recovery_key(key: &str) -> bool {
-    key.starts_with("freehand.") || matches!(key, "folded" | "next" | "noside")
+    key.starts_with("freehand.")
+        || matches!(
+            key,
+            "folded" | "next" | "theme" | "sidebar" | "drawer" | "codeWrap" | "wide" | "noside"
+        )
 }
 
 fn apply_unseen_badge(win: &WebviewWindow, count: usize) {
@@ -904,7 +894,8 @@ async fn desktop_restart_service(
     app: AppHandle,
     ctx: State<'_, DesktopAppContext>,
 ) -> Result<Value, String> {
-    ctx.bridge.replay_recovery_into(&ctx.srv_state);
+    ctx.bridge
+        .replay_recovery_into(&ctx.srv_state.workbench_state);
 
     let mut reload_url = ctx.boot_url.clone();
     let fragment = hash
@@ -1429,7 +1420,7 @@ fn build_preload_init_script(auth_token: &str) -> String {
       }}
     }},
     checkUpdates: async () => ({{
-      message: (await postDesktop("check-updates")).message || "Freehand (Rust + Tauri v2) is up to date."
+      message: (await postDesktop("check-updates")).message || "Could not check for updates. Visit https://github.com/Sinka-ai/FreeHand/releases/latest"
     }}),
     saveUIState: async (changes) => {{ await postDesktop("save-ui-state", {{ changes }}); }},
     ackUIState: async (changes) => {{ await postDesktop("ack-ui-state", {{ changes }}); }},
@@ -1718,7 +1709,7 @@ fn main() {
     .expect("failed to start embedded Freehand Axum server");
 
     // Replay any unsynced write-ahead drafts from ~/.freehand/draft-recovery.json on launch
-    bridge.replay_recovery_into(&server.state);
+    bridge.replay_recovery_into(&server.state.workbench_state);
 
     let port = server.port;
     let boot_url: url::Url = server.url.parse().expect("valid loopback URL");
@@ -1776,7 +1767,9 @@ fn main() {
                         if is_local {
                             true
                         } else {
-                            let _ = open::that(nav_url.as_str());
+                            if matches!(nav_url.scheme(), "http" | "https" | "mailto") {
+                                let _ = open::that(nav_url.as_str());
+                            }
                             false
                         }
                     });
@@ -2017,8 +2010,8 @@ startxref\n271\n%%EOF\n";
         assert!(resp_icon.body().starts_with(b"\x89PNG\r\n\x1a\n"));
     }
 
-    #[tokio::test]
-    async fn test_recovery_merge_ack_and_replay() {
+    #[test]
+    fn test_recovery_merge_ack_and_replay() {
         let tmp = tempfile::tempdir().unwrap();
         let state_path = tmp.path().join("desktop_state.json");
         let recovery_path = tmp.path().join("draft-recovery.json");
@@ -2054,23 +2047,33 @@ startxref\n271\n%%EOF\n";
         assert!(saved["freehand.drafts"].get("s1").is_none());
         assert_eq!(saved["freehand.drafts"]["s2"], "draft two");
 
-        // Replay into embedded web server's WorkbenchStateStore
-        let work = tmp.path().join("work");
-        fs::create_dir_all(&work).unwrap();
-        let srv = start_web_server(WebServerOptions {
-            port: 0,
-            cwd: work,
-            token: None,
-            background_mode: true,
-            desktop: None,
-        })
-        .await
-        .unwrap();
-        bridge.replay_recovery_into(&srv.state);
+        let before = bridge.recovery.lock().unwrap().clone();
+        let invalid = json!({"freehand.a": "not saved", "invalid": 5});
+        assert!(bridge
+            .save_recovery_changes(invalid.as_object().unwrap())
+            .is_err());
+        assert_eq!(*bridge.recovery.lock().unwrap(), before);
+        let store = WorkbenchStateStore::open_at(tmp.path().join("test.sqlite3")).unwrap();
+        let mut too_many = Map::new();
+        for n in 0..101 {
+            too_many.insert(format!("freehand.key{n}"), json!("value"));
+        }
+        bridge.save_recovery_changes(&too_many).unwrap();
+        assert!(store.try_apply_changes(&too_many, None, None).is_err());
+        bridge.replay_recovery_into(&store);
+        assert!(recovery_path.is_file());
+        assert!(bridge
+            .recovery
+            .lock()
+            .unwrap()
+            .contains_key("freehand.drafts"));
+        bridge.ack_recovery_changes(&too_many);
+        bridge.replay_recovery_into(&store);
         assert!(!recovery_path.exists());
-        let boot_js = srv.state.workbench_state.bootstrap_js();
-        assert!(boot_js.contains("draft two"));
-        freehand_web::RunningWebServer::shutdown_state(&srv.state);
+        assert!(store.bootstrap_js().contains("draft two"));
+        bridge.save_ui_recovery(&json!({"changes": {"freehand.drafts": null}}));
+        bridge.replay_recovery_into(&store);
+        assert!(!store.bootstrap_js().contains("draft two"));
     }
 
     #[test]

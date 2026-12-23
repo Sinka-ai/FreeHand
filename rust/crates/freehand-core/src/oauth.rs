@@ -6,7 +6,7 @@ use base64::engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD};
 use base64::Engine;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
@@ -106,7 +106,7 @@ pub fn decode_jwt_claims(token: &str) -> Result<Value> {
         .decode(payload_b64)
         .or_else(|_| {
             let mut padded = payload_b64.to_string();
-            while padded.len() % 4 != 0 {
+            while !padded.len().is_multiple_of(4) {
                 padded.push('=');
             }
             URL_SAFE.decode(padded)
@@ -127,39 +127,30 @@ pub fn validate_id_token_claims(
     expected_nonce: Option<&str>,
 ) -> Result<Value> {
     let claims = decode_jwt_claims(id_token)?;
-    let expected_iss = expected_issuer.trim_end_matches('/');
-    if let Some(iss) = claims.get("iss").and_then(|v| v.as_str()) {
-        if !expected_iss.is_empty() && iss.trim_end_matches('/') != expected_iss {
-            bail!(
-                "ID token issuer '{}' does not match expected '{}'",
-                iss,
-                expected_iss
-            );
-        }
+    let issuer = claims
+        .get("iss")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if issuer.is_empty() || issuer.trim_end_matches('/') != expected_issuer.trim_end_matches('/') {
+        bail!("ID token issuer does not match expected issuer");
     }
-    if !expected_client_id.is_empty() && expected_client_id != DYNAMIC_CLIENT_ID {
-        let aud_matches = match claims.get("aud") {
-            Some(Value::String(s)) => s == expected_client_id,
-            Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(expected_client_id)),
-            None => true,
-            _ => false,
-        };
-        if !aud_matches {
-            bail!("ID token audience does not match issued client_id");
-        }
+    let aud_matches = match claims.get("aud") {
+        Some(Value::String(s)) => s == expected_client_id,
+        Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(expected_client_id)),
+        _ => false,
+    };
+    if !aud_matches || expected_client_id.is_empty() {
+        bail!("ID token audience does not match issued client_id");
     }
-    if let Some(exp) = claims.get("exp").and_then(|v| v.as_f64()) {
-        let now = chrono::Utc::now().timestamp() as f64;
-        if exp < now - 60.0 {
-            bail!("ID token has expired");
-        }
+    let exp = claims
+        .get("exp")
+        .and_then(Value::as_f64)
+        .context("ID token is missing expiration")?;
+    if exp < chrono::Utc::now().timestamp() as f64 - 60.0 {
+        bail!("ID token has expired");
     }
-    if let Some(want_nonce) = expected_nonce {
-        if let Some(got_nonce) = claims.get("nonce").and_then(|v| v.as_str()) {
-            if got_nonce != want_nonce {
-                bail!("ID token nonce does not match pending sign-in");
-            }
-        }
+    if expected_nonce.is_some() && claims.get("nonce").and_then(Value::as_str) != expected_nonce {
+        bail!("ID token nonce does not match pending sign-in");
     }
     let sub = claims
         .get("sub")
@@ -295,6 +286,7 @@ pub struct OAuthLoginOutcome {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum OAuthFlowStatus {
     Pending,
     Completed(OAuthLoginOutcome),
@@ -355,11 +347,11 @@ impl OAuthFlowHandle {
 pub async fn start_chatgpt_oauth_flow(opts: ChatGptOAuthOptions) -> Result<OAuthFlowHandle> {
     let issuer = auth_base_url();
     let host_id = get_or_create_host_id()?;
-    let store = AuthStore::load();
+    let store = AuthStore::try_load()?;
     let existing = if opts.new_account {
         None
     } else {
-        store.active_account().cloned()
+        store.selected_account().cloned()
     };
 
     let listener = match TcpListener::bind(("127.0.0.1", opts.port)).await {
@@ -606,30 +598,20 @@ async fn run_oauth_callback_and_exchange(
     )
     .await?;
 
-    let access_token = token_json
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("token response is missing access_token"))?
-        .to_string();
-    let refresh_token = token_json
-        .get("refresh_token")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .map(|s| s.to_string());
     let id_token = token_json
         .get("id_token")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string());
 
-    let claims = if let Some(ref idt) = id_token {
-        validate_id_token_claims(idt, issuer, &issued_client_id, Some(expected_nonce))?
-    } else {
-        // Fallback: decode JWT claims from access_token if id_token was omitted by a custom OAuth provider
-        decode_jwt_claims(&access_token)
-            .context("token response did not contain a valid ID token")?
-    };
+    let claims = validate_id_token_claims(
+        id_token
+            .as_deref()
+            .context("token response did not contain an ID token")?,
+        issuer,
+        &issued_client_id,
+        Some(expected_nonce),
+    )?;
 
     let subject = claims
         .get("sub")
@@ -659,58 +641,22 @@ async fn run_oauth_callback_and_exchange(
         }
     }
 
-    let expires_in = token_json
-        .get("expires_in")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(3600.0);
-    let expires_at = chrono::Utc::now().timestamp() as f64 + expires_in;
-    let scopes: Vec<String> = token_json
-        .get("scope")
-        .and_then(|v| v.as_str())
-        .map(|s| s.split_whitespace().map(|x| x.to_string()).collect())
-        .filter(|v: &Vec<String>| !v.is_empty())
-        .unwrap_or_else(|| {
-            OAUTH_SCOPE
-                .split_whitespace()
-                .map(|x| x.to_string())
-                .collect()
-        });
-    let plan_usage = scopes.iter().any(|s| s == PLAN_SCOPE);
-    let token_type = token_json
-        .get("token_type")
-        .and_then(|v| v.as_str())
-        .unwrap_or("Bearer")
-        .to_string();
-    let saved_at = Some(chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
-
-    let mut store = AuthStore::load();
+    let _lock = lock_oauth_store().await?;
+    let mut store = AuthStore::try_load()?;
     let first_sign_in = store
         .accounts
         .get(&subject)
         .map(|a| a.client_id.trim().is_empty())
         .unwrap_or(true);
-    let prev_extra = store
-        .accounts
-        .get(&subject)
-        .map(|a| a.extra.clone())
-        .unwrap_or_else(Map::new);
-
-    let account = OAuthAccount {
+    let mut account = OAuthAccount {
         subject: subject.clone(),
         email,
         issuer: token_issuer,
         client_id: issued_client_id,
         ext_agent_host_id: Some(host_id.to_string()),
-        access_token,
-        refresh_token,
-        id_token,
-        token_type,
-        expires_at,
-        scopes,
-        plan_usage,
-        saved_at,
-        extra: prev_extra,
+        ..store.accounts.remove(&subject).unwrap_or_default()
     };
+    apply_token_response(&mut account, &token_json)?;
 
     store.accounts.insert(subject.clone(), account.clone());
     store.active = Some(subject);
@@ -797,9 +743,75 @@ async fn exchange_authorization_code(
     serde_json::from_str(&text).context("invalid JSON from OAuth token endpoint")
 }
 
+fn apply_token_response(account: &mut OAuthAccount, body: &Value) -> Result<()> {
+    let required = |key: &str| {
+        body.get(key)
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .with_context(|| format!("token response is missing {key}"))
+    };
+    let access = required("access_token")?;
+    let refresh = required("refresh_token")?;
+    let expiry = body
+        .get("expires_in")
+        .and_then(Value::as_f64)
+        .filter(|n| *n > 0.0)
+        .context("token response is missing expires_in")?;
+    account.access_token = access.to_owned();
+    account.refresh_token = Some(refresh.to_owned());
+    account.expires_at = chrono::Utc::now().timestamp() as f64 + expiry;
+    account.token_type = body["token_type"].as_str().unwrap_or("Bearer").into();
+    if let Some(id) = body["id_token"].as_str().filter(|s| !s.is_empty()) {
+        account.id_token = Some(id.to_owned());
+    }
+    if let Some(scope) = body["scope"].as_str().filter(|s| !s.trim().is_empty()) {
+        account.scopes = scope.split_whitespace().map(str::to_owned).collect();
+    }
+    account.plan_usage = account.scopes.iter().any(|s| s == PLAN_SCOPE);
+    account.saved_at = Some(chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
+    Ok(())
+}
+
+async fn lock_oauth_store() -> Result<fs::File> {
+    let path = freehand_home().join("auth.lock");
+    tokio::task::spawn_blocking(move || {
+        let file = fs::OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(path)?;
+        file.lock()?;
+        Ok(file)
+    })
+    .await?
+}
+
+fn refresh_target<'a>(
+    store: &'a mut AuthStore,
+    acc: &OAuthAccount,
+) -> Option<&'a mut OAuthAccount> {
+    store.accounts.get_mut(&acc.subject).filter(|target| {
+        target.client_id == acc.client_id && target.refresh_token == acc.refresh_token
+    })
+}
+
 /// Refreshes an expired/near-expiry ChatGPT OAuth account token, persisting rotated refresh tokens
 /// and clearing unusable credentials on terminal OAuth errors (`invalid_grant`, etc.).
 pub async fn refresh_chatgpt_oauth_account(acc: &OAuthAccount) -> Result<String> {
+    let _lock = lock_oauth_store().await?;
+    let latest = AuthStore::try_load()?;
+    let current = latest
+        .active_account()
+        .filter(|a| a.subject == acc.subject && a.client_id == acc.client_id)
+        .context("ChatGPT account changed; retry with the active sign-in")?;
+    if current.refresh_token != acc.refresh_token || current.access_token != acc.access_token {
+        if current.expires_at > chrono::Utc::now().timestamp() as f64
+            && !current.access_token.is_empty()
+        {
+            return Ok(current.access_token.clone());
+        }
+        bail!("ChatGPT sign-in changed; retry with the active sign-in");
+    }
     let refresh_tok = acc
         .refresh_token
         .as_deref()
@@ -844,14 +856,13 @@ pub async fn refresh_chatgpt_oauth_account(acc: &OAuthAccount) -> Result<String>
     if !(200..300).contains(&status) {
         if let Some(code) = extract_oauth_error_code(&text) {
             if TERMINAL_REFRESH_ERRORS.contains(&code.as_str()) {
-                let mut store = AuthStore::load();
-                let key = store.active.clone().unwrap_or_else(|| acc.subject.clone());
-                if let Some(target) = store.accounts.get_mut(&key) {
+                let mut store = AuthStore::try_load()?;
+                if let Some(target) = refresh_target(&mut store, acc) {
                     target.access_token.clear();
                     target.refresh_token = None;
                     target.id_token = None;
                     target.expires_at = 0.0;
-                    let _ = store.save();
+                    store.save()?;
                 }
                 bail!(
                     "ChatGPT sign-in is no longer valid ({}); run `freehand login`",
@@ -863,46 +874,18 @@ pub async fn refresh_chatgpt_oauth_account(acc: &OAuthAccount) -> Result<String>
     }
 
     let body: Value = serde_json::from_str(&text)?;
-    let new_access = body
-        .get("access_token")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| anyhow!("missing access_token in refresh response"))?
-        .to_string();
-
-    let mut store = AuthStore::load();
-    let key = store.active.clone().unwrap_or_else(|| acc.subject.clone());
-    if let Some(target) = store.accounts.get_mut(&key) {
-        target.access_token = new_access.clone();
-        if let Some(rt) = body
-            .get("refresh_token")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            target.refresh_token = Some(rt.to_string());
-        }
-        if let Some(idt) = body
-            .get("id_token")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.is_empty())
-        {
-            target.id_token = Some(idt.to_string());
-        }
-        if let Some(exp) = body.get("expires_in").and_then(|v| v.as_f64()) {
-            target.expires_at = chrono::Utc::now().timestamp() as f64 + exp;
-        }
-        if let Some(sc) = body.get("scope").and_then(|v| v.as_str()) {
-            let parsed: Vec<String> = sc.split_whitespace().map(|x| x.to_string()).collect();
-            if !parsed.is_empty() {
-                target.plan_usage = parsed.iter().any(|s| s == PLAN_SCOPE);
-                target.scopes = parsed;
-            }
-        }
-        target.saved_at = Some(chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string());
+    let mut store = AuthStore::try_load()?;
+    if let Some(target) = refresh_target(&mut store, acc) {
+        apply_token_response(target, &body)?;
+        let new_access = target.access_token.clone();
+        let usable = target.plan_usage && store.active.as_deref() == Some(acc.subject.as_str());
         store.save()?;
+        if usable {
+            return Ok(new_access);
+        }
     }
 
-    Ok(new_access)
+    bail!("ChatGPT account or plan access changed during token refresh")
 }
 
 /// Revokes the active ChatGPT OAuth refresh token (or access token) via OIDC discovery `revocation_endpoint`
@@ -910,12 +893,9 @@ pub async fn refresh_chatgpt_oauth_account(acc: &OAuthAccount) -> Result<String>
 /// When `remove_account` is false, preserves `client_id` and `ext_agent_host_id` for seamless re-login (matching `auth.py`).
 /// Returns `Ok(true)` if remote revocation succeeded (or no token was present), `Ok(false)` if cleared locally after remote error.
 pub async fn logout_chatgpt_oauth(remove_account: bool) -> Result<bool> {
-    let mut store = AuthStore::load();
-    let Some(active_key) = store
-        .active
-        .clone()
-        .or_else(|| store.accounts.keys().next().cloned())
-    else {
+    let _lock = lock_oauth_store().await?;
+    let store = AuthStore::try_load()?;
+    let Some(active_key) = store.active.clone() else {
         return Ok(true);
     };
     let Some(acc) = store.accounts.get(&active_key).cloned() else {
@@ -993,10 +973,14 @@ pub async fn logout_chatgpt_oauth(remove_account: bool) -> Result<bool> {
         }
     }
 
+    let mut store = AuthStore::try_load()?;
+    if refresh_target(&mut store, &acc).is_none() {
+        bail!("ChatGPT account changed during logout");
+    }
     if remove_account {
         store.accounts.remove(&active_key);
         if store.active.as_deref() == Some(active_key.as_str()) {
-            store.active = store.accounts.keys().next().cloned();
+            store.active = None;
         }
     } else if let Some(target) = store.accounts.get_mut(&active_key) {
         target.access_token.clear();
@@ -1006,4 +990,55 @@ pub async fn logout_chatgpt_oauth(remove_account: bool) -> Result<bool> {
     }
     store.save()?;
     Ok(revoked)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn incomplete_oauth_claims_are_rejected() {
+        let claims = json!({
+            "iss": "https://issuer.example",
+            "aud": ["client"], "exp": chrono::Utc::now().timestamp() + 60,
+            "nonce": "request", "sub": "account",
+        });
+        let validate = |payload: &Value| {
+            let encoded = b64url_nopad(payload.to_string().as_bytes());
+            validate_id_token_claims(
+                &format!("header.{encoded}.unused"),
+                "https://issuer.example",
+                "client",
+                Some("request"),
+            )
+        };
+        assert!(validate(&claims).is_ok());
+        for key in ["iss", "aud", "exp", "nonce", "sub"] {
+            let mut partial = claims.clone();
+            partial.as_object_mut().unwrap().remove(key);
+            assert!(validate(&partial).is_err());
+        }
+    }
+
+    #[test]
+    fn refresh_must_not_modify_a_different_or_newer_sign_in() {
+        let account = OAuthAccount {
+            subject: "first".into(),
+            client_id: "one".into(),
+            ..Default::default()
+        };
+        let mut store = AuthStore {
+            active: Some("second".into()),
+            ..Default::default()
+        };
+        store.accounts.insert("first".into(), account.clone());
+        store
+            .accounts
+            .insert("second".into(), OAuthAccount::default());
+        let target = refresh_target(&mut store, &account).unwrap();
+        assert_eq!(target.subject, "first");
+        target.client_id = "next".into();
+        assert!(refresh_target(&mut store, &account).is_none());
+    }
 }

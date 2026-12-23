@@ -1,4 +1,4 @@
-use crate::auth::ResolvedCredential;
+use crate::auth::{cloud_endpoint, CloudEndpoint, ResolvedCredential};
 use crate::calltrace::CallTrace;
 use crate::cloud_providers::{
     call_azure_claude, call_azure_openai, call_bedrock_anthropic, call_bedrock_openai,
@@ -8,7 +8,6 @@ use crate::config::SessionConfig;
 use crate::ws_responses::{should_use_ws_responses, try_openai_responses_ws, WsConnectAttempt};
 use crate::VERSION;
 use anyhow::Result;
-use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -122,7 +121,7 @@ enum ResolvedRoute {
 }
 
 fn resolve_provider_route(cfg: &SessionConfig) -> ResolvedRoute {
-    let lower_base = cfg.api_base.to_lowercase();
+    let endpoint = cloud_endpoint(&cfg.api_base);
     match cfg.provider.as_str() {
         "copilot" => ResolvedRoute::Copilot,
         "bedrock" => ResolvedRoute::BedrockAnthropic,
@@ -132,29 +131,29 @@ fn resolve_provider_route(cfg: &SessionConfig) -> ResolvedRoute {
         "vertex" => ResolvedRoute::VertexGemini,
         "vertex-claude" => ResolvedRoute::VertexClaude,
         "openai-responses" => {
-            if lower_base.contains(".openai.azure.com") {
+            if endpoint == Some(CloudEndpoint::Azure) {
                 ResolvedRoute::AzureOpenAi
             } else {
                 ResolvedRoute::OpenAiResponses
             }
         }
         "anthropic" => {
-            if lower_base.contains(".amazonaws.com") {
+            if endpoint == Some(CloudEndpoint::Bedrock) {
                 ResolvedRoute::BedrockAnthropic
-            } else if lower_base.contains(".services.ai.azure.com") {
+            } else if endpoint == Some(CloudEndpoint::AzureClaude) {
                 ResolvedRoute::AzureClaude
-            } else if cfg.auth == "google" || lower_base.contains("aiplatform.googleapis.com") {
+            } else if cfg.auth == "google" || endpoint == Some(CloudEndpoint::Vertex) {
                 ResolvedRoute::VertexClaude
             } else {
                 ResolvedRoute::Anthropic
             }
         }
         _ => {
-            if lower_base.contains(".amazonaws.com") {
+            if endpoint == Some(CloudEndpoint::Bedrock) {
                 ResolvedRoute::BedrockOpenAi
-            } else if lower_base.contains(".openai.azure.com") {
+            } else if endpoint == Some(CloudEndpoint::Azure) {
                 ResolvedRoute::AzureOpenAi
-            } else if cfg.auth == "google" || lower_base.contains("aiplatform.googleapis.com") {
+            } else if cfg.auth == "google" || endpoint == Some(CloudEndpoint::Vertex) {
                 ResolvedRoute::VertexGemini
             } else {
                 ResolvedRoute::OpenAiChat
@@ -258,41 +257,18 @@ pub async fn call_provider_with_options(
                         WsConnectAttempt::FallbackToHttp { message, detail } => {
                             *ws_disabled = true;
                             on_transport_fallback(&message, &detail);
-                            if cfg.api_base.starts_with("ws://")
-                                || cfg.api_base.starts_with("wss://")
-                            {
-                                let mut http_cfg = cfg.clone();
-                                if let Some(rest) = http_cfg.api_base.strip_prefix("wss://") {
-                                    http_cfg.api_base = format!("https://{rest}");
-                                } else if let Some(rest) = http_cfg.api_base.strip_prefix("ws://") {
-                                    http_cfg.api_base = format!("http://{rest}");
-                                }
-                                call_openai_responses(
-                                    &client,
-                                    &http_cfg,
-                                    cred,
-                                    system_prompt,
-                                    wire_items,
-                                    tool_spec,
-                                    session_id,
-                                    &delta_tx,
-                                    &cancel,
-                                )
-                                .await
-                            } else {
-                                call_openai_responses(
-                                    &client,
-                                    cfg,
-                                    cred,
-                                    system_prompt,
-                                    wire_items,
-                                    tool_spec,
-                                    session_id,
-                                    &delta_tx,
-                                    &cancel,
-                                )
-                                .await
-                            }
+                            call_openai_responses(
+                                &client,
+                                cfg,
+                                cred,
+                                system_prompt,
+                                wire_items,
+                                tool_spec,
+                                session_id,
+                                &delta_tx,
+                                &cancel,
+                            )
+                            .await
                         }
                     }
                 } else {
@@ -522,6 +498,12 @@ pub(crate) fn build_openai_responses_payload(
     // Strip server-assigned `id` from sendable items so edited transcripts never trip ID ownership checks
     let clean_input: Vec<Value> = wire_items
         .iter()
+        .filter(|item| {
+            item["type"] != "reasoning"
+                || item["encrypted_content"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+        })
         .map(|item| {
             let mut c = item.clone();
             if let Some(obj) = c.as_object_mut() {
@@ -568,6 +550,7 @@ pub(crate) fn finalize_openai_responses_items(
 ) -> ProviderTurnOutput {
     let mut new_items = Vec::new();
     let mut tool_calls = Vec::new();
+    let mut message_text = String::new();
     for item in items {
         let item_type = item.get("type").and_then(|t| t.as_str()).unwrap_or("");
         if item_type == "function_call" {
@@ -594,12 +577,11 @@ pub(crate) fn finalize_openai_responses_items(
             });
         } else if item_type == "message"
             && item.get("role").and_then(|r| r.as_str()) == Some("assistant")
-            && assistant_text.is_empty()
         {
             if let Some(arr) = item.get("content").and_then(|c| c.as_array()) {
                 for part in arr {
                     if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
-                        assistant_text.push_str(t);
+                        message_text.push_str(t);
                     }
                 }
             }
@@ -607,7 +589,9 @@ pub(crate) fn finalize_openai_responses_items(
         new_items.push(item);
     }
 
-    if new_items.is_empty() && !assistant_text.is_empty() {
+    if !message_text.is_empty() {
+        assistant_text = message_text;
+    } else if !assistant_text.is_empty() {
         new_items.push(json!({
             "type": "message",
             "role": "assistant",
@@ -635,25 +619,32 @@ pub(crate) async fn parse_openai_responses_sse_response(
     let mut usage = TokenUsage::default();
 
     let mut sse = SseLineParser::default();
-    let mut stream = resp.bytes_stream();
-
-    loop {
-        let chunk_opt = tokio::select! {
-            c = stream.next() => c,
-            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+    let mut resp = resp;
+    'stream: loop {
+        let Some(events) = sse.read_events(&mut resp, cancel).await? else {
+            return Err(ProviderError::Transport(
+                "stream ended before response.completed".into(),
+            ));
         };
-        let Some(chunk_res) = chunk_opt else {
-            break;
-        };
-        let chunk = chunk_res.map_err(|e| ProviderError::Transport(e.to_string()))?;
-        for (_event_name, data) in sse.feed(&chunk) {
-            if data == "[DONE]" || data.is_empty() {
-                continue;
+        for (event_name, data) in events {
+            if data.trim() == "[DONE]" {
+                return Err(ProviderError::Transport(
+                    "stream ended before response.completed".into(),
+                ));
             }
-            let Ok(ev) = serde_json::from_str::<Value>(&data) else {
+            let Ok(mut ev) = serde_json::from_str::<Value>(&data) else {
                 continue;
             };
-            let ev_type = ev.get("type").and_then(|t| t.as_str()).unwrap_or("");
+            if matches!(ev["status"].as_str(), Some("completed" | "incomplete"))
+                && ev["output"].is_array()
+            {
+                ev = json!({"type": "response.completed", "response": ev});
+            }
+            let ev_type = ev
+                .get("type")
+                .and_then(Value::as_str)
+                .or(event_name.as_deref())
+                .unwrap_or("");
             match ev_type {
                 "response.output_text.delta" => {
                     if let Some(d) = ev.get("delta").and_then(|d| d.as_str()) {
@@ -698,6 +689,7 @@ pub(crate) async fn parse_openai_responses_sse_response(
                                 u.get("output_tokens").and_then(|v| v.as_u64()).unwrap_or(0);
                         }
                     }
+                    break 'stream;
                 }
                 "response.failed" | "error" => {
                     let msg = ev.to_string();
@@ -726,6 +718,19 @@ pub(crate) async fn parse_openai_responses_sse_response(
     ))
 }
 
+fn http_responses_url(api_base: &str) -> String {
+    let base = api_base.trim_end_matches('/');
+    let base = base.strip_suffix("/responses").unwrap_or(base);
+    let base = if let Some(rest) = base.strip_prefix("wss://") {
+        format!("https://{rest}")
+    } else if let Some(rest) = base.strip_prefix("ws://") {
+        format!("http://{rest}")
+    } else {
+        base.to_string()
+    };
+    format!("{base}/responses")
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn call_openai_responses(
     client: &reqwest::Client,
@@ -738,7 +743,7 @@ async fn call_openai_responses(
     delta_tx: &mpsc::UnboundedSender<StreamDelta>,
     cancel: &CancellationToken,
 ) -> std::result::Result<ProviderTurnOutput, ProviderError> {
-    let url = format!("{}/responses", cfg.api_base.trim_end_matches('/'));
+    let url = http_responses_url(&cfg.api_base);
     let payload = build_openai_responses_payload(cfg, cred, system_prompt, wire_items, tool_spec);
 
     let mut req = client
@@ -807,6 +812,7 @@ pub(crate) async fn parse_openai_chat_sse_response(
         id: String,
         name: String,
         arguments: String,
+        extra: serde_json::Map<String, Value>,
     }
 
     let mut assistant_text = String::new();
@@ -814,24 +820,25 @@ pub(crate) async fn parse_openai_chat_sse_response(
     let mut calls_by_idx: BTreeMap<usize, PartialCall> = BTreeMap::new();
     let mut usage = TokenUsage::default();
     let mut sse = SseLineParser::default();
-    let mut stream = resp.bytes_stream();
+    let mut resp = resp;
+    let mut finished = false;
 
-    loop {
-        let chunk_opt = tokio::select! {
-            c = stream.next() => c,
-            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-        };
-        let Some(chunk_res) = chunk_opt else {
-            break;
-        };
-        let chunk = chunk_res.map_err(|e| ProviderError::Transport(e.to_string()))?;
-        for (_ev_name, data) in sse.feed(&chunk) {
-            if data == "[DONE]" || data.is_empty() {
-                continue;
+    'stream: while let Some(events) = sse.read_events(&mut resp, cancel).await? {
+        for (_ev_name, data) in events {
+            if data.trim() == "[DONE]" {
+                finished = true;
+                break 'stream;
             }
             let Ok(ev) = serde_json::from_str::<Value>(&data) else {
                 continue;
             };
+            if !ev["error"].is_null() {
+                let status = ev["error"]["code"]
+                    .as_u64()
+                    .and_then(|n| u16::try_from(n).ok())
+                    .unwrap_or(500);
+                return Err(classify_http_error(status, ev.to_string()));
+            }
             if let Some(u) = ev.get("usage") {
                 usage.input_tokens = u
                     .get("prompt_tokens")
@@ -860,7 +867,8 @@ pub(crate) async fn parse_openai_chat_sse_response(
             else {
                 continue;
             };
-            let Some(delta) = choice.get("delta") else {
+            finished |= !choice["finish_reason"].is_null();
+            let Some(delta) = choice.get("delta").or_else(|| choice.get("message")) else {
                 continue;
             };
             if let Some(r) = delta
@@ -891,6 +899,15 @@ pub(crate) async fn parse_openai_chat_sse_response(
                             entry.id = id.to_string();
                         }
                     }
+                    if let Some(fields) = tc.as_object() {
+                        for (k, v) in fields {
+                            if !matches!(k.as_str(), "index" | "id" | "function" | "type")
+                                && !v.is_null()
+                            {
+                                entry.extra.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
                     if let Some(f) = tc.get("function") {
                         if let Some(n) = f.get("name").and_then(|v| v.as_str()) {
                             entry.name.push_str(n);
@@ -902,6 +919,11 @@ pub(crate) async fn parse_openai_chat_sse_response(
                 }
             }
         }
+    }
+    if !finished {
+        return Err(ProviderError::Transport(
+            "stream ended before the final chat chunk".into(),
+        ));
     }
     let _ = delta_tx.send(StreamDelta::BlockEnd);
 
@@ -923,14 +945,18 @@ pub(crate) async fn parse_openai_chat_sse_response(
         } else {
             pc.arguments
         };
-        wire_tool_calls.push(json!({
+        let mut call = json!({
             "id": call_id,
             "type": "function",
             "function": {
                 "name": name,
                 "arguments": args,
             }
-        }));
+        });
+        if let Some(fields) = call.as_object_mut() {
+            fields.extend(pc.extra);
+        }
+        wire_tool_calls.push(call);
         tool_calls.push(ToolCallRequest {
             call_id,
             name,
@@ -1076,6 +1102,7 @@ struct AnthBlock {
 
 #[derive(Default)]
 struct AnthStreamAccumulator {
+    finished: bool,
     blocks: BTreeMap<usize, AnthBlock>,
     assistant_text: String,
     reasoning_text: String,
@@ -1184,7 +1211,9 @@ impl AnthStreamAccumulator {
             "content_block_stop" => {
                 let _ = delta_tx.send(StreamDelta::BlockEnd);
             }
+            "message_stop" => self.finished = true,
             "message_delta" => {
+                self.finished |= ev["delta"]["stop_reason"].is_string();
                 if let Some(u) = ev.get("usage") {
                     if let Some(o) = u.get("output_tokens").and_then(|v| v.as_u64()) {
                         self.out_tok = o;
@@ -1199,7 +1228,12 @@ impl AnthStreamAccumulator {
         Ok(())
     }
 
-    fn finish(self) -> ProviderTurnOutput {
+    fn finish(self) -> std::result::Result<ProviderTurnOutput, ProviderError> {
+        if !self.finished {
+            return Err(ProviderError::Transport(
+                "stream ended before message_stop".into(),
+            ));
+        }
         let mut content_arr = Vec::new();
         let mut tool_calls = Vec::new();
         for blk in self.blocks.into_values() {
@@ -1250,7 +1284,7 @@ impl AnthStreamAccumulator {
             direct_cost_usd: None,
         };
 
-        ProviderTurnOutput {
+        Ok(ProviderTurnOutput {
             new_transcript_items: vec![json!({
                 "role": "assistant",
                 "content": content_arr
@@ -1259,7 +1293,7 @@ impl AnthStreamAccumulator {
             reasoning_text: self.reasoning_text,
             tool_calls,
             usage,
-        }
+        })
     }
 }
 
@@ -1277,7 +1311,7 @@ pub(crate) fn parse_anthropic_sse_bytes(
             acc.feed_event(&ev, delta_tx)?;
         }
     }
-    Ok(acc.finish())
+    acc.finish()
 }
 
 pub(crate) async fn parse_anthropic_sse_response(
@@ -1287,18 +1321,9 @@ pub(crate) async fn parse_anthropic_sse_response(
 ) -> std::result::Result<ProviderTurnOutput, ProviderError> {
     let mut acc = AnthStreamAccumulator::default();
     let mut sse = SseLineParser::default();
-    let mut stream = resp.bytes_stream();
-
-    loop {
-        let chunk_opt = tokio::select! {
-            c = stream.next() => c,
-            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-        };
-        let Some(chunk_res) = chunk_opt else {
-            break;
-        };
-        let chunk = chunk_res.map_err(|e| ProviderError::Transport(e.to_string()))?;
-        for (_ev_name, data) in sse.feed(&chunk) {
+    let mut resp = resp;
+    while let Some(events) = sse.read_events(&mut resp, cancel).await? {
+        for (_ev_name, data) in events {
             if data.is_empty() {
                 continue;
             }
@@ -1306,10 +1331,13 @@ pub(crate) async fn parse_anthropic_sse_response(
                 continue;
             };
             acc.feed_event(&ev, delta_tx)?;
+            if ev["type"] == "message_stop" {
+                return acc.finish();
+            }
         }
     }
 
-    Ok(acc.finish())
+    acc.finish()
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1398,9 +1426,44 @@ pub(crate) struct SseLineParser {
     buf: Vec<u8>,
     current_event: Option<String>,
     data_lines: Vec<String>,
+    eof: bool,
 }
 
 impl SseLineParser {
+    async fn read_events(
+        &mut self,
+        resp: &mut reqwest::Response,
+        cancel: &CancellationToken,
+    ) -> std::result::Result<Option<Vec<(Option<String>, String)>>, ProviderError> {
+        if self.eof {
+            return Ok(None);
+        }
+        if resp
+            .headers()
+            .get("content-type")
+            .and_then(|h| h.to_str().ok())
+            .is_some_and(|s| s.starts_with("application/json"))
+        {
+            let mut raw = Vec::new();
+            while let Some(chunk) = tokio::select! {
+                c = resp.chunk() => c.map_err(|e| ProviderError::Transport(e.to_string()))?,
+                _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+            } {
+                raw.extend_from_slice(&chunk);
+            }
+            self.eof = true;
+            let data =
+                String::from_utf8(raw).map_err(|e| ProviderError::Transport(e.to_string()))?;
+            return Ok(Some(vec![(None, data)]));
+        }
+        let chunk = tokio::select! {
+            c = resp.chunk() => c.map_err(|e| ProviderError::Transport(e.to_string()))?,
+            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+        };
+        self.eof = chunk.is_none();
+        Ok(Some(self.feed(chunk.as_deref().unwrap_or(b"\n\n"))))
+    }
+
     pub(crate) fn feed(&mut self, chunk: &[u8]) -> Vec<(Option<String>, String)> {
         self.buf.extend_from_slice(chunk);
         let mut out = Vec::new();
@@ -1428,5 +1491,128 @@ impl SseLineParser {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio_tungstenite::tungstenite::http::Response;
+
+    fn response(content_type: &str, body: &str) -> reqwest::Response {
+        Response::builder()
+            .header("content-type", content_type)
+            .body(body.to_owned())
+            .unwrap()
+            .into()
+    }
+
+    fn sse(body: &str) -> reqwest::Response {
+        response("text/event-stream", body)
+    }
+
+    #[tokio::test]
+    async fn unfinished_streams_never_return_partial_tool_calls() {
+        let (tx, _) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let item =
+            json!({"type": "function_call", "name": "bash", "call_id": "c1", "arguments": "{}"});
+        let event = json!({"type": "response.output_item.done", "output_index": 0, "item": item});
+        let body = format!("data: {event}\n\ndata: [DONE]\n\n");
+        assert!(matches!(
+            parse_openai_responses_sse_response(sse(&body), &tx, &cancel).await,
+            Err(ProviderError::Transport(_))
+        ));
+        let chat =
+            json!({"choices": [{"delta": {"tool_calls": [{"id": "c1", "function": item}]}}]});
+        let body = format!("data: {chat}\n\n");
+        assert!(matches!(
+            parse_openai_chat_sse_response(sse(&body), &tx, &cancel).await,
+            Err(ProviderError::Transport(_))
+        ));
+        let event = json!({"type": "content_block_start", "content_block": {"id": "c1", "type": "tool_use"}});
+        let body = format!("data: {event}\n\n");
+        assert!(matches!(
+            parse_anthropic_sse_response(sse(&body), &tx, &cancel).await,
+            Err(ProviderError::Transport(_))
+        ));
+        assert!(parse_anthropic_sse_bytes(body.as_bytes(), &tx).is_err());
+    }
+
+    #[tokio::test]
+    async fn terminal_event_at_eof_and_event_field_are_recognized() {
+        let (tx, _) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let body = concat!(
+            "event: response.output_text.delta\r\ndata: {\"delta\":\"ответ\"}\r\n\r\n",
+            "event: response.completed\r\ndata: {\"response\":{\"usage\":{\"output_tokens\":5}}}"
+        );
+        let out = parse_openai_responses_sse_response(sse(body), &tx, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(out.assistant_text, "ответ");
+        assert_eq!(out.usage.output_tokens, 5);
+        let body = "data: {\"type\":\"message_stop\"}";
+        assert!(parse_anthropic_sse_response(sse(body), &tx, &cancel)
+            .await
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn chat_errors_inside_successful_http_responses_are_propagated() {
+        let (tx, _) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let body = "data: {\"error\":{\"code\":429}}\n\ndata: [DONE]\n\n";
+        assert!(matches!(
+            parse_openai_chat_sse_response(sse(body), &tx, &cancel).await,
+            Err(ProviderError::Http {
+                status: 429,
+                retryable: true,
+                ..
+            })
+        ));
+    }
+
+    #[tokio::test]
+    async fn non_streamed_compatible_endpoints_keep_complete_answers_and_vendor_tool_fields() {
+        let (tx, _) = mpsc::unbounded_channel();
+        let cancel = CancellationToken::new();
+        let calls = json!([{
+            "id": "c1", "function": {"name": "bash", "arguments": "{}"},
+            "extra_content": {"google": {"thought_signature": "example"}}
+        }]);
+        let body =
+            json!({"choices": [{"message": {"tool_calls": calls}, "finish_reason": "tool_calls"}]});
+        let resp = response("application/json; charset=utf-8", &body.to_string());
+        let out = parse_openai_chat_sse_response(resp, &tx, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(
+            out.new_transcript_items[0]["tool_calls"][0]["extra_content"],
+            calls[0]["extra_content"]
+        );
+
+        let body = json!({"status": "completed", "output": [
+            {"type": "message", "role": "assistant", "content": [{"text": "один "}]},
+            {"type": "message", "role": "assistant", "content": [{"text": "два"}]}
+        ]});
+        let resp = response("application/json", &body.to_string());
+        let out = parse_openai_responses_sse_response(resp, &tx, &cancel)
+            .await
+            .unwrap();
+        assert_eq!(out.assistant_text, "один два");
+    }
+
+    #[test]
+    fn fallback_url_works_for_later_turns_and_existing_response_suffix() {
+        assert_eq!(
+            http_responses_url("wss://example.test/v1/responses/"),
+            "https://example.test/v1/responses"
+        );
+        assert_eq!(
+            http_responses_url("ws://localhost:9000"),
+            "http://localhost:9000/responses"
+        );
     }
 }

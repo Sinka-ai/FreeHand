@@ -172,9 +172,10 @@ pub struct CreateSessionOpts {
 
 impl SessionHandle {
     pub fn create(opts: CreateSessionOpts) -> Result<Self> {
-        let user_cfg = UserConfig::load();
+        let user_cfg = UserConfig::try_load()?;
         let id = generate_session_id();
         let dir = sessions_root().join(&id);
+        fs::create_dir(&dir)?;
         ensure_dir_0700(&dir)?;
         fs::create_dir_all(dir.join("log").join("outputs"))?;
         fs::create_dir_all(dir.join(".state"))?;
@@ -196,19 +197,33 @@ impl SessionHandle {
             )
         };
 
-        let (active_cid, eff_conn) = user_cfg.effective_connection_config();
+        let (active_cid, mut eff_conn) = user_cfg.effective_connection_config();
+        let profile_provider = eff_conn
+            .get("provider")
+            .and_then(Value::as_str)
+            .unwrap_or("openai-responses");
+        let provider = opts
+            .provider
+            .unwrap_or_else(|| profile_provider.to_string());
+        let profile_base = eff_conn
+            .get("api_base")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| default_api_base_for_provider(profile_provider));
+        let use_profile = provider == profile_provider
+            && opts.api_base.as_deref().is_none_or(|base| {
+                base.trim_end_matches('/') == profile_base.trim_end_matches('/')
+            });
+        if !use_profile {
+            eff_conn.clear();
+        }
         let conn_str = |k: &str| {
             eff_conn
                 .get(k)
-                .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
+                .and_then(Value::as_str)
+                .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(str::to_owned)
         };
-
-        let provider = opts
-            .provider
-            .or_else(|| conn_str("provider"))
-            .unwrap_or_else(|| "openai-responses".to_string());
         let model = opts
             .model
             .or_else(|| conn_str("model"))
@@ -228,7 +243,14 @@ impl SessionHandle {
         let progress_updates = user_cfg.progress_updates.unwrap_or(opts.interactive);
 
         let mut extra = Map::new();
-        extra.insert("connection_id".into(), Value::String(active_cid));
+        if use_profile {
+            extra.insert("connection_id".into(), Value::String(active_cid));
+        }
+        if opts.no_project {
+            extra.insert("project_instructions".into(), Value::Bool(false));
+        } else if let Some(trusted) = user_cfg.is_project_trusted(&workdir_path) {
+            extra.insert("project_instructions".into(), Value::Bool(trusted));
+        }
         for k in [
             "gateway",
             "model_defaults",
@@ -267,7 +289,10 @@ impl SessionHandle {
             interactive: opts.interactive,
             web: opts.web,
             compaction: eff_conn.get("compaction").cloned().filter(|v| !v.is_null()),
-            pricing_per_token: None,
+            pricing_per_token: eff_conn
+                .get("pricing_per_token")
+                .cloned()
+                .and_then(|v| serde_json::from_value(v).ok()),
             max_turns: 500,
             extra,
         };
@@ -315,7 +340,7 @@ impl SessionHandle {
     }
 
     pub fn load_dir(dir: &Path) -> Result<Self> {
-        if !dir.is_dir() {
+        if !fs::symlink_metadata(dir)?.is_dir() {
             bail!("session directory does not exist: {}", dir.display());
         }
         let id = dir
@@ -323,24 +348,19 @@ impl SessionHandle {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "session".into());
 
-        let mut has_explicit_workdir = false;
-        let mut config: SessionConfig = if let Ok(raw) = fs::read_to_string(dir.join("config.json"))
-        {
-            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
-                has_explicit_workdir = v
-                    .get("workdir")
-                    .and_then(|w| w.as_str())
-                    .map(|s| !s.trim().is_empty())
-                    .unwrap_or(false);
-            }
-            serde_json::from_str(&raw).unwrap_or_default()
-        } else {
-            SessionConfig::default()
-        };
+        let config_path = dir.join("config.json");
+        let raw: Value = serde_json::from_slice(&fs::read(&config_path)?)
+            .with_context(|| format!("invalid session configuration: {}", config_path.display()))?;
+        let has_explicit_workdir = raw
+            .get("workdir")
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty());
+        let mut config: SessionConfig = serde_json::from_value(raw)
+            .with_context(|| format!("invalid session configuration: {}", config_path.display()))?;
 
         let mut record: SessionRecord =
-            if let Ok(raw) = fs::read_to_string(dir.join("session.json")) {
-                serde_json::from_str(&raw)?
+            if let Some(record) = read_optional_json(&dir.join("session.json"))? {
+                record
             } else {
                 SessionRecord {
                     id: id.clone(),
@@ -368,12 +388,8 @@ impl SessionHandle {
             }
         }
 
-        let mut meta: SessionMeta =
-            if let Ok(raw) = fs::read_to_string(dir.join(".state").join("meta.json")) {
-                serde_json::from_str(&raw).unwrap_or_else(|_| SessionMeta::new(&id))
-            } else {
-                SessionMeta::new(&id)
-            };
+        let mut meta: SessionMeta = read_optional_json(&dir.join(".state").join("meta.json"))?
+            .unwrap_or_else(|| SessionMeta::new(&id));
         if meta.session_id.is_empty() {
             meta.session_id = id.clone();
         }
@@ -398,24 +414,8 @@ impl SessionHandle {
     }
 
     pub fn load_by_id_or_prefix(id_prefix: &str) -> Result<Self> {
-        let exact = sessions_root().join(id_prefix);
-        if exact.is_dir() {
-            return Self::load_dir(&exact);
-        }
-        let mut matches = Vec::new();
-        if let Ok(entries) = fs::read_dir(sessions_root()) {
-            for entry in entries.flatten() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                if name.starts_with(id_prefix) && entry.path().is_dir() {
-                    matches.push(entry.path());
-                }
-            }
-        }
-        matches.sort();
-        match matches.pop() {
-            Some(p) => Self::load_dir(&p),
-            None => Err(anyhow!("no session found matching '{id_prefix}'")),
-        }
+        let path = resolve_unique_dir(&sessions_root(), id_prefix)?;
+        Self::load_dir(&path)
     }
 
     pub fn latest_for_cwd(cwd: &Path) -> Result<Self> {
@@ -679,10 +679,11 @@ impl SessionHandle {
     }
 
     pub fn load_messages_index(&self) -> Vec<MessageTurnIndex> {
-        match fs::read_to_string(self.dir.join("messages.json")) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-            Err(_) => Vec::new(),
-        }
+        self.try_messages_index().unwrap_or_default()
+    }
+
+    fn try_messages_index(&self) -> Result<Vec<MessageTurnIndex>> {
+        Ok(read_optional_json(&self.dir.join("messages.json"))?.unwrap_or_default())
     }
 
     pub fn append_message_index(
@@ -691,7 +692,7 @@ impl SessionHandle {
         commit: Option<String>,
         text: &str,
     ) -> Result<usize> {
-        let mut list = self.load_messages_index();
+        let mut list = self.try_messages_index()?;
         let idx = list.len();
         list.push(MessageTurnIndex {
             items: items_len,
@@ -710,7 +711,8 @@ impl SessionHandle {
     /// back to right before user turn `target_turn_idx`.
     /// Returns `(original_user_prompt_text, remaining_transcript_items_count)`.
     pub fn rewind_conversation(&mut self, target_turn_idx: usize) -> Result<(String, usize)> {
-        let mut messages = self.load_messages_index();
+        let _guard = lock_session(&self.dir)?;
+        let mut messages = self.try_messages_index()?;
         if target_turn_idx >= messages.len() {
             bail!(
                 "turn index {} is out of range (session has {} recorded user turns)",
@@ -793,9 +795,14 @@ impl SessionHandle {
     }
 
     pub fn fork(&self) -> Result<Self> {
+        let _guard = lock_session(&self.dir)?;
         let new_id = generate_session_id();
         let new_dir = sessions_root().join(&new_id);
-        copy_dir_recursive(&self.dir, &new_dir)?;
+        let staging = tempfile::Builder::new()
+            .prefix(".fork-")
+            .tempdir_in(sessions_root())?;
+        copy_dir_recursive(&self.dir, staging.path())?;
+        fs::rename(staging.path(), &new_dir)?;
         let mut forked = Self::load_dir(&new_dir)?;
         forked.id = new_id.clone();
         forked.record.id = new_id.clone();
@@ -818,7 +825,9 @@ pub fn list_all_sessions() -> Vec<SessionHandle> {
     let mut out = Vec::new();
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir() {
+        if !entry.file_name().to_string_lossy().starts_with('.')
+            && entry.file_type().is_ok_and(|t| t.is_dir())
+        {
             if let Ok(h) = SessionHandle::load_dir(&p) {
                 out.push(h);
             }
@@ -832,32 +841,123 @@ pub fn list_all_sessions() -> Vec<SessionHandle> {
     out
 }
 
-pub fn trash_session(session_id: &str) -> Result<()> {
-    let src = sessions_root().join(session_id);
-    if !src.exists() {
-        return Ok(());
+pub(crate) fn read_optional_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+    match fs::read(path) {
+        Ok(bytes) => {
+            Ok(Some(serde_json::from_slice(&bytes).with_context(|| {
+                format!("invalid JSON in {}", path.display())
+            })?))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
     }
-    let trash_dir = freehand_home().join("trash");
-    ensure_dir_0700(&trash_dir)?;
-    let dst = trash_dir.join(session_id);
-    if dst.exists() {
-        let _ = fs::remove_dir_all(&dst);
+}
+
+fn validate_session_id(id: &str) -> Result<()> {
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+    {
+        bail!("invalid session ID");
     }
-    fs::rename(&src, &dst)
-        .with_context(|| format!("failed moving session {} to trash", session_id))?;
-    let _ = fs::write(dst.join(".trashed-at"), format!("{}", now_unix()));
     Ok(())
 }
 
-pub fn restore_trashed_session(session_id: &str) -> Result<()> {
-    let src = freehand_home().join("trash").join(session_id);
-    if !src.exists() {
-        bail!("session '{}' not found in trash", session_id);
+pub(crate) fn resolve_unique_dir(root: &Path, prefix: &str) -> Result<PathBuf> {
+    validate_session_id(prefix)?;
+    let exact = root.join(prefix);
+    if fs::symlink_metadata(&exact).is_ok_and(|m| m.is_dir()) {
+        return Ok(exact);
     }
-    let _ = fs::remove_file(src.join(".trashed-at"));
-    let dst = sessions_root().join(session_id);
-    fs::rename(&src, &dst)?;
+    let mut found = None;
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with(prefix)
+            && validate_session_id(&name).is_ok()
+            && entry.file_type()?.is_dir()
+        {
+            if found.is_some() {
+                bail!("ambiguous session prefix '{prefix}'; use a longer prefix or the full ID");
+            }
+            found = Some(entry.path());
+        }
+    }
+    found.ok_or_else(|| anyhow!("no session found matching '{prefix}'"))
+}
+
+pub(crate) fn lock_session(dir: &Path) -> Result<[fs::File; 2]> {
+    if !fs::symlink_metadata(dir)?.is_dir() {
+        bail!("Session directory has moved.");
+    }
+    let state = dir.join(".state");
+    match fs::create_dir(&state) {
+        Ok(()) => {}
+        Err(e)
+            if e.kind() == std::io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(&state)?.is_dir() => {}
+        Err(e) => return Err(e.into()),
+    }
+    let acquire = |name: &str| -> Result<fs::File> {
+        let mut options = OpenOptions::new();
+        options.create(true).read(true).write(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let file = options.open(state.join(name))?;
+        file.try_lock()
+            .context("This session is busy in another Freehand process.")?;
+        Ok(file)
+    };
+    Ok([acquire("session.lock")?, acquire("checkpoint.lock")?])
+}
+
+fn move_session(session_id: &str, to_trash: bool) -> Result<()> {
+    validate_session_id(session_id)?;
+    let sessions = sessions_root();
+    let trash = freehand_home().join("trash");
+    if to_trash {
+        ensure_dir_0700(&trash)?;
+    }
+    for root in [&sessions, &trash] {
+        if !fs::symlink_metadata(root)?.is_dir() {
+            bail!("expected a session directory at {}", root.display());
+        }
+    }
+    let (from, to) = if to_trash {
+        (sessions, trash)
+    } else {
+        (trash, sessions)
+    };
+    let src = from.join(session_id);
+    let dst = to.join(session_id);
+    if !fs::symlink_metadata(&src).is_ok_and(|m| m.is_dir()) {
+        bail!("session '{session_id}' not found in {}", from.display());
+    }
+    if !matches!(fs::symlink_metadata(&dst), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        bail!("cannot move session '{session_id}': destination already exists or is inaccessible");
+    }
+    let _guard = lock_session(&src)?;
+    if to_trash {
+        write_atomic_0600(&src.join(".trashed-at"), now_unix().to_string().as_bytes())?;
+    }
+    fs::rename(&src, &dst).with_context(|| format!("failed moving session {session_id}"))?;
+    if !to_trash {
+        let _ = fs::remove_file(dst.join(".trashed-at"));
+    }
     Ok(())
+}
+
+pub fn trash_session(session_id: &str) -> Result<()> {
+    move_session(session_id, true)
+}
+
+pub fn restore_trashed_session(session_id: &str) -> Result<()> {
+    move_session(session_id, false)
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
@@ -870,9 +970,10 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         }
         let s_path = entry.path();
         let d_path = dst.join(name);
-        if s_path.is_dir() {
+        let kind = entry.file_type()?;
+        if kind.is_dir() {
             copy_dir_recursive(&s_path, &d_path)?;
-        } else if s_path.is_file() {
+        } else if kind.is_file() {
             fs::copy(&s_path, &d_path)?;
         }
     }
@@ -883,23 +984,18 @@ pub fn read_python_tool_output(session_dir: &Path, raw_output: &str) -> String {
     if raw_output.is_empty() {
         return String::new();
     }
-    let candidate = Path::new(raw_output);
-    let resolved = if candidate.is_file() {
-        Some(candidate.to_path_buf())
-    } else if let Some(fname) = candidate.file_name() {
-        let local = session_dir.join("log").join("outputs").join(fname);
-        if local.is_file() {
-            Some(local)
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-
-    let Some(file_path) = resolved else {
+    let Some(name) = Path::new(raw_output).file_name() else {
         return raw_output.to_string();
     };
+    let outputs = session_dir.join("log").join("outputs");
+    let file_path = outputs.join(name);
+    if ![session_dir.join("log"), outputs]
+        .iter()
+        .all(|p| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir()))
+        || !fs::symlink_metadata(&file_path).is_ok_and(|m| m.is_file())
+    {
+        return raw_output.to_string();
+    }
     let Ok(bytes) = fs::read(&file_path) else {
         return String::new();
     };

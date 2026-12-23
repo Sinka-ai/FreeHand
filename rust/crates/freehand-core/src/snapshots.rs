@@ -1,4 +1,5 @@
 use crate::config::{ensure_dir_0700, freehand_home, write_atomic_0600};
+use crate::session::{read_optional_json, MessageTurnIndex};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -86,6 +87,8 @@ pub struct RewindCodeOutcome {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct OverwrittenBackup {
     before_commit: String,
+    #[serde(default)]
+    restored_commit: Option<String>,
     paths: Vec<String>,
 }
 
@@ -136,10 +139,22 @@ impl SnapshotManager {
     }
 
     pub fn load_entries(&self) -> Vec<SnapshotEntry> {
-        match fs::read_to_string(self.snapshots_json_path()) {
-            Ok(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-            Err(_) => Vec::new(),
-        }
+        self.try_entries().unwrap_or_default()
+    }
+
+    fn try_entries(&self) -> Result<Vec<SnapshotEntry>> {
+        Ok(read_optional_json(&self.snapshots_json_path())?.unwrap_or_default())
+    }
+
+    fn lock_store(&self) -> Result<fs::File> {
+        let path = self.shadow_git.as_ref().context("Snapshots disabled")?;
+        ensure_dir_0700(path)?;
+        let file = fs::File::options()
+            .create(true)
+            .append(true)
+            .open(path.join("freehand.lock"))?;
+        file.lock()?;
+        Ok(file)
     }
 
     pub fn save_entries(&self, entries: &[SnapshotEntry]) -> Result<()> {
@@ -276,6 +291,8 @@ impl SnapshotManager {
         if self.shadow_git.is_none() {
             return Ok(None);
         }
+        let _guard = self.lock_store()?;
+        let mut entries = self.try_entries()?;
         let shadow = self.ensure_repo()?;
         let short_label: String = label.chars().take(200).collect();
         let commit = self.stage_and_commit(&shadow, &format!("before: {short_label}"))?;
@@ -288,7 +305,6 @@ impl SnapshotManager {
             end: None,
             end_time: None,
         };
-        let mut entries = self.load_entries();
         entries.push(entry.clone());
         self.save_entries(&entries)?;
         Ok(Some(entry))
@@ -298,11 +314,15 @@ impl SnapshotManager {
         if self.shadow_git.is_none() {
             return Ok(None);
         }
+        let _guard = self.lock_store()?;
         let shadow = self.ensure_repo()?;
-        let mut entries = self.load_entries();
+        let mut entries = self.try_entries()?;
         let Some(last) = entries.last_mut() else {
             return Ok(None);
         };
+        if last.end.is_some() {
+            bail!("The checkpoint is already closed.");
+        }
         let end_sha = self.stage_and_commit(&shadow, "after turn")?;
         let start_sha = last.commit.clone();
         last.end = Some(end_sha.clone());
@@ -322,7 +342,7 @@ impl SnapshotManager {
         if !shadow.join("HEAD").exists() {
             return Ok(DiffReport::default());
         }
-        let entries = self.load_entries();
+        let entries = self.try_entries()?;
         let Some(last) = entries.last() else {
             return Ok(DiffReport::default());
         };
@@ -332,54 +352,50 @@ impl SnapshotManager {
             None => last.end.clone(),
         };
 
-        let mut status_args = vec!["diff", "--name-status", "--no-renames", from];
-        if let Some(ref t) = to_owned {
-            status_args.push(t);
+        let changes = self.changed_paths(shadow, from, to_owned.as_deref())?;
+        let mut args = vec!["diff", "-z", "--numstat", "--no-renames", from];
+        args.extend(to_owned.as_deref());
+        args.push("--");
+        let raw = self.run_git(shadow, &args)?;
+        let mut stats = BTreeMap::new();
+        for line in std::str::from_utf8(&raw)?.split_terminator('\0') {
+            let mut fields = line.splitn(3, '\t');
+            let a = fields.next().context("missing additions")?;
+            let d = fields.next().context("missing deletions")?;
+            let path = fields.next().context("missing file name")?;
+            stats.insert(
+                path,
+                (
+                    a == "-" || d == "-",
+                    a.parse().unwrap_or(0),
+                    d.parse().unwrap_or(0),
+                ),
+            );
         }
-        let status_out = String::from_utf8_lossy(&self.run_git(shadow, &status_args)?).to_string();
-
-        let mut numstat_args = vec!["diff", "--numstat", "--no-renames", from];
-        if let Some(ref t) = to_owned {
-            numstat_args.push(t);
-        }
-        let numstat_out =
-            String::from_utf8_lossy(&self.run_git(shadow, &numstat_args)?).to_string();
-
-        let mut stats_map: BTreeMap<String, (bool, usize, usize)> = BTreeMap::new();
-        for line in numstat_out.lines() {
-            let parts: Vec<&str> = line.split('\t').collect();
-            if parts.len() >= 3 {
-                let binary = parts[0] == "-" || parts[1] == "-";
-                let added = parts[0].parse::<usize>().unwrap_or(0);
-                let deleted = parts[1].parse::<usize>().unwrap_or(0);
-                stats_map.insert(parts[2].to_string(), (binary, added, deleted));
-            }
-        }
-
-        let mut files = Vec::new();
-        for line in status_out.lines() {
-            if let Some((st, path)) = line.split_once('\t') {
-                let code = st.chars().next().unwrap_or('M').to_string();
+        let files = changes
+            .into_iter()
+            .map(|(status, path)| {
                 let (binary, added, deleted) =
-                    stats_map.get(path).copied().unwrap_or((false, 0, 0));
-                files.push(ChangedFileInfo {
-                    path: path.to_string(),
-                    status: code,
+                    stats.get(path.as_str()).copied().unwrap_or_default();
+                ChangedFileInfo {
+                    path,
+                    status,
                     binary,
                     added,
                     deleted,
-                });
-            }
-        }
+                }
+            })
+            .collect();
 
         let mut patch_args = vec!["diff", from];
         if let Some(ref t) = to_owned {
             patch_args.push(t);
         }
+        patch_args.push("--");
         let mut patch = String::from_utf8_lossy(&self.run_git(shadow, &patch_args)?).to_string();
         let mut cut = false;
         if patch.len() > 200_000 {
-            patch.truncate(200_000);
+            patch.truncate(patch.floor_char_boundary(200_000));
             cut = true;
         }
 
@@ -393,145 +409,50 @@ impl SnapshotManager {
         })
     }
 
-    /// Reverts the last turn's file changes, preserving post-turn user edits via 3-way `git merge-file`
-    /// and refusing cleanly on overlapping conflicts unless `force = true`.
+    fn changed_paths(
+        &self,
+        shadow: &Path,
+        from: &str,
+        to: Option<&str>,
+    ) -> Result<Vec<(String, String)>> {
+        let mut args = vec!["diff", "-z", "--name-status", "--no-renames", from];
+        args.extend(to);
+        args.push("--");
+        let raw = self.run_git(shadow, &args)?;
+        let mut fields = std::str::from_utf8(&raw)?.split_terminator('\0');
+        let mut result = Vec::new();
+        while let Some(status) = fields.next() {
+            let path = fields.next().context("missing path in git diff")?;
+            result.push((status.to_owned(), path.to_owned()));
+        }
+        Ok(result)
+    }
+
     pub fn undo(&self, force: bool) -> Result<UndoOutcome> {
-        let shadow = self.ensure_repo()?;
-        let mut entries = self.load_entries();
-        let Some(entry) = entries.pop() else {
-            bail!("Nothing to undo in this session.");
-        };
-
-        let now_commit = self.stage_and_commit(&shadow, "before safe restore")?;
-        let end_commit = entry.end.clone().unwrap_or_else(|| now_commit.clone());
-
-        let diff_out = String::from_utf8_lossy(&self.run_git(
-            &shadow,
-            &[
-                "diff",
-                "--name-status",
-                "--no-renames",
-                &entry.commit,
-                &end_commit,
-            ],
-        )?)
-        .to_string();
-
-        enum Plan {
-            Delete(String),
-            Checkout(String, String), // (status, path)
-            WriteMerged(String, Vec<u8>),
-        }
-
-        let mut plans = Vec::new();
-        let mut conflicts = Vec::new();
-
-        for line in diff_out.lines() {
-            let Some((st, rel_path)) = line.split_once('\t') else {
-                continue;
-            };
-            validate_safe_rel_path(&self.workdir, rel_path)?;
-            let status_char = st.chars().next().unwrap_or('M');
-            let end_oid = self.blob_oid(&shadow, &end_commit, rel_path);
-            let now_oid = self.blob_oid(&shadow, &now_commit, rel_path);
-
-            if now_oid == end_oid {
-                // Untouched since turn finished
-                if status_char == 'A' {
-                    plans.push(Plan::Delete(rel_path.to_string()));
-                } else {
-                    plans.push(Plan::Checkout("M".into(), rel_path.to_string()));
-                }
-            } else if force {
-                if status_char == 'A' {
-                    plans.push(Plan::Delete(rel_path.to_string()));
-                } else {
-                    plans.push(Plan::Checkout("M".into(), rel_path.to_string()));
-                }
-            } else {
-                // File changed after turn ended -> attempt 3-way merge-file
-                match (
-                    self.read_blob(&shadow, &now_commit, rel_path),
-                    self.read_blob(&shadow, &end_commit, rel_path),
-                    self.read_blob(&shadow, &entry.commit, rel_path),
-                ) {
-                    (Some(cur_b), Some(end_b), Some(start_b))
-                        if !cur_b.contains(&0) && !end_b.contains(&0) && !start_b.contains(&0) =>
-                    {
-                        match self.merge_three_blobs(&shadow, &cur_b, &end_b, &start_b) {
-                            Ok(Some(merged)) => {
-                                plans.push(Plan::WriteMerged(rel_path.to_string(), merged))
-                            }
-                            _ => conflicts.push(rel_path.to_string()),
-                        }
-                    }
-                    _ => conflicts.push(rel_path.to_string()),
-                }
-            }
-        }
-
-        if !conflicts.is_empty() {
-            bail!(
-                "{} changed after the agent edited {}, in the same places. Nothing was restored.",
-                conflicts.join(", "),
-                if conflicts.len() > 1 { "them" } else { "it" }
-            );
-        }
-
-        let mut actions = Vec::new();
-        for plan in plans {
-            match plan {
-                Plan::Delete(rel) => {
-                    let target = self.workdir.join(&rel);
-                    if target.exists() {
-                        let _ = fs::remove_file(&target);
-                    }
-                    actions.push(UndoFileAction {
-                        status: "D".into(),
-                        path: rel,
-                    });
-                }
-                Plan::Checkout(st, rel) => {
-                    let lit = format!(":(literal){rel}");
-                    self.run_git(&shadow, &["checkout", &entry.commit, "--", &lit])?;
-                    actions.push(UndoFileAction {
-                        status: st,
-                        path: rel,
-                    });
-                }
-                Plan::WriteMerged(rel, bytes) => {
-                    let target = self.workdir.join(&rel);
-                    if let Some(parent) = target.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::write(&target, bytes)?;
-                    actions.push(UndoFileAction {
-                        status: "K".into(),
-                        path: rel,
-                    });
-                }
-            }
-        }
-
-        self.save_entries(&entries)?;
+        let _session = crate::session::lock_session(&self.session_dir)?;
+        let _guard = self.lock_store()?;
+        let entries = self.try_entries()?;
+        let last = entries.last().context("Nothing to undo in this session.")?;
+        let result = self.restore_steps(&entries, entries.len() - 1, force, None)?;
         Ok(UndoOutcome {
-            label: entry.label,
-            files: actions,
+            label: last.label.clone(),
+            files: result.files,
         })
     }
 
-    fn blob_oid(&self, shadow: &Path, commit: &str, rel_path: &str) -> Option<String> {
-        let spec = format!("{commit}:{rel_path}");
-        let out = self
-            .git_cmd(shadow)
-            .args(["rev-parse", &spec])
-            .output()
-            .ok()?;
-        if out.status.success() {
-            Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
-        } else {
-            None
+    fn tree_entry(&self, shadow: &Path, commit: &str, rel: &str) -> Result<Option<String>> {
+        let path = format!(":(literal){rel}");
+        let raw = self.run_git(shadow, &["ls-tree", "-z", commit, "--", &path])?;
+        if raw.is_empty() {
+            return Ok(None);
         }
+        let (entry, _) = std::str::from_utf8(&raw)?
+            .split_once('\t')
+            .context("missing tree entry")?;
+        if !entry.contains(" blob ") {
+            bail!("Refusing to replace a directory or nested repository: {rel}");
+        }
+        Ok(Some(entry.to_string()))
     }
 
     fn read_blob(&self, shadow: &Path, commit: &str, rel_path: &str) -> Option<Vec<u8>> {
@@ -584,23 +505,15 @@ impl SnapshotManager {
     }
 
     fn resolve_commit_for_turn(&self, target_turn_idx: usize) -> Result<String> {
-        let msgs_path = self.session_dir.join("messages.json");
-        if let Ok(raw) = fs::read_to_string(&msgs_path) {
-            if let Ok(msgs) = serde_json::from_str::<Vec<crate::session::MessageTurnIndex>>(&raw) {
-                if let Some(m) = msgs.get(target_turn_idx) {
-                    if let Some(ref c) = m.commit {
-                        if !c.trim().is_empty() {
-                            return Ok(c.clone());
-                        }
-                    }
-                }
-            }
-        }
-        let entries = self.load_entries();
-        if let Some(entry) = entries.get(target_turn_idx) {
-            return Ok(entry.commit.clone());
-        }
-        bail!("No saved file checkpoint found for turn index {target_turn_idx}.");
+        let messages: Vec<MessageTurnIndex> =
+            read_optional_json(&self.session_dir.join("messages.json"))?.unwrap_or_default();
+        messages
+            .get(target_turn_idx)
+            .and_then(|m| m.commit.clone())
+            .filter(|c| !c.trim().is_empty())
+            .with_context(|| {
+                format!("No saved file checkpoint found for turn index {target_turn_idx}.")
+            })
     }
 
     /// Previews what rewinding files back to `target_turn_idx` would do to each file
@@ -612,8 +525,9 @@ impl SnapshotManager {
 
     /// Previews what rewinding files back to `target_commit` would do to each file.
     pub fn rewind_preview_commit(&self, target_commit: &str) -> Result<Vec<RewindFilePreview>> {
+        let _guard = self.lock_store()?;
         let shadow = self.ensure_repo()?;
-        let entries = self.load_entries();
+        let entries = self.try_entries()?;
         let at = entries
             .iter()
             .position(|e| e.commit == target_commit)
@@ -621,7 +535,7 @@ impl SnapshotManager {
                 anyhow!("That file checkpoint is no longer in this session; only the conversation can go back.")
             })?;
 
-        let (now_commit, steps) = self.plan_multi_turn_rewind(&shadow, &entries[at..])?;
+        let (now_commit, steps) = self.plan_multi_turn_rewind(&shadow, &entries[at..], None)?;
         let mut previews = Vec::with_capacity(steps.len());
 
         for step in steps {
@@ -671,8 +585,9 @@ impl SnapshotManager {
     /// user edits via 3-way merge. Refuses on overlapping conflicts unless `force = true` (when `force = true`,
     /// records a backup of overwritten user edits restorable via `put_back()`).
     pub fn rewind_code_to(&self, target_commit: &str, force: bool) -> Result<RewindCodeOutcome> {
-        let shadow = self.ensure_repo()?;
-        let entries = self.load_entries();
+        let _session = crate::session::lock_session(&self.session_dir)?;
+        let _guard = self.lock_store()?;
+        let entries = self.try_entries()?;
         let at = entries
             .iter()
             .position(|e| e.commit == target_commit)
@@ -680,7 +595,19 @@ impl SnapshotManager {
                 anyhow!("That file checkpoint is no longer in this session; only the conversation can go back.")
             })?;
 
-        let (now_commit, steps) = self.plan_multi_turn_rewind(&shadow, &entries[at..])?;
+        self.restore_steps(&entries, at, force, None)
+    }
+
+    fn restore_steps(
+        &self,
+        entries: &[SnapshotEntry],
+        at: usize,
+        force: bool,
+        selected: Option<&[String]>,
+    ) -> Result<RewindCodeOutcome> {
+        let shadow = self.ensure_repo()?;
+        let target_commit = &entries[at].commit;
+        let (now_commit, steps) = self.plan_multi_turn_rewind(&shadow, &entries[at..], selected)?;
         let conflicts: Vec<String> = steps
             .iter()
             .filter(|s| s.how == StepHow::Conflict)
@@ -695,6 +622,15 @@ impl SnapshotManager {
             );
         }
 
+        let backup_path = self.overwritten_backup_path();
+        let mut backup = OverwrittenBackup {
+            before_commit: now_commit.clone(),
+            restored_commit: None,
+            paths: conflicts.clone(),
+        };
+        if !conflicts.is_empty() {
+            write_atomic_0600(&backup_path, &serde_json::to_vec_pretty(&backup)?)?;
+        }
         let mut actions = Vec::with_capacity(steps.len());
         for step in steps {
             match step.target {
@@ -706,7 +642,7 @@ impl SnapshotManager {
                     });
                 }
                 PlannedTarget::Commit { commit, .. } => {
-                    let existed_now = self.blob_oid(&shadow, &now_commit, &step.path).is_some();
+                    let existed_now = self.tree_entry(&shadow, &now_commit, &step.path)?.is_some();
                     let lit = format!(":(literal){}", step.path);
                     self.run_git(&shadow, &["checkout", &commit, "--", &lit])?;
                     actions.push(UndoFileAction {
@@ -719,7 +655,13 @@ impl SnapshotManager {
                     if let Some(parent) = target.parent() {
                         fs::create_dir_all(parent)?;
                     }
-                    fs::write(&target, bytes)?;
+                    let mode = fs::symlink_metadata(&target)?.permissions();
+                    let mut tmp = tempfile::NamedTempFile::new_in(
+                        target.parent().context("missing parent")?,
+                    )?;
+                    std::io::Write::write_all(&mut tmp, &bytes)?;
+                    tmp.as_file().set_permissions(mode)?;
+                    tmp.persist(&target)?;
                     actions.push(UndoFileAction {
                         status: "K".into(),
                         path: step.path,
@@ -728,18 +670,13 @@ impl SnapshotManager {
             }
         }
 
-        let backup_path = self.overwritten_backup_path();
         if !conflicts.is_empty() {
-            let backup = OverwrittenBackup {
-                before_commit: now_commit,
-                paths: conflicts.clone(),
-            };
+            backup.restored_commit = Some(self.stage_and_commit(&shadow, "after forced restore")?);
             write_atomic_0600(&backup_path, &serde_json::to_vec_pretty(&backup)?)?;
-        } else if backup_path.exists() {
-            let _ = fs::remove_file(&backup_path);
         }
-
-        self.save_entries(&entries[..at])?;
+        if selected.is_none() {
+            self.save_entries(&entries[..at])?;
+        }
         Ok(RewindCodeOutcome {
             target_commit: target_commit.to_string(),
             files: actions,
@@ -753,63 +690,26 @@ impl SnapshotManager {
         if paths.is_empty() {
             bail!("No file paths specified to revert.");
         }
-        let shadow = self.ensure_repo()?;
-        let entries = self.load_entries();
-        let last = entries
-            .last()
-            .ok_or_else(|| anyhow!("There is no checkpoint to restore these files from."))?;
-
         for rel in paths {
             validate_safe_rel_path(&self.workdir, rel)?;
         }
-        let wanted: std::collections::HashSet<&str> = paths.iter().map(|s| s.as_str()).collect();
-        let now_commit = self.stage_and_commit(&shadow, "now")?;
-        let diff_out = String::from_utf8_lossy(&self.run_git(
-            &shadow,
-            &[
-                "diff",
-                "--name-status",
-                "--no-renames",
-                &last.commit,
-                &now_commit,
-            ],
-        )?)
-        .to_string();
-
-        let mut actions = Vec::new();
-        for line in diff_out.lines() {
-            let Some((st, rel_path)) = line.split_once('\t') else {
-                continue;
-            };
-            if !wanted.contains(rel_path) {
-                continue;
-            }
-            validate_safe_rel_path(&self.workdir, rel_path)?;
-            let code = st.chars().next().unwrap_or('M');
-            if code == 'A' {
-                self.remove_file_and_empty_parents(rel_path)?;
-                actions.push(UndoFileAction {
-                    status: "D".into(),
-                    path: rel_path.to_string(),
-                });
-            } else {
-                let lit = format!(":(literal){rel_path}");
-                self.run_git(&shadow, &["checkout", &last.commit, "--", &lit])?;
-                actions.push(UndoFileAction {
-                    status: if code == 'D' { "A".into() } else { "M".into() },
-                    path: rel_path.to_string(),
-                });
-            }
-        }
-
+        let _session = crate::session::lock_session(&self.session_dir)?;
+        let _guard = self.lock_store()?;
+        let entries = self.try_entries()?;
+        let last = entries
+            .last()
+            .context("There is no checkpoint to restore these files from.")?;
+        let result = self.restore_steps(&entries, entries.len() - 1, false, Some(paths))?;
         Ok(UndoOutcome {
             label: last.label.clone(),
-            files: actions,
+            files: result.files,
         })
     }
 
     /// Restores user edits that were overwritten by a forced `rewind_code_to(..., true)`.
     pub fn put_back(&self) -> Result<UndoOutcome> {
+        let _session = crate::session::lock_session(&self.session_dir)?;
+        let _guard = self.lock_store()?;
         let shadow = self.ensure_repo()?;
         let backup_path = self.overwritten_backup_path();
         if !backup_path.is_file() {
@@ -819,10 +719,21 @@ impl SnapshotManager {
         let backup: OverwrittenBackup =
             serde_json::from_str(&raw).context("corrupt overwritten backup metadata")?;
 
-        let mut actions = Vec::new();
+        let now = self.stage_and_commit(&shadow, "before put back")?;
         for rel in &backup.paths {
             validate_safe_rel_path(&self.workdir, rel)?;
-            if self.blob_oid(&shadow, &backup.before_commit, rel).is_some() {
+            if let Some(after) = &backup.restored_commit {
+                if self.tree_entry(&shadow, after, rel)? != self.tree_entry(&shadow, &now, rel)? {
+                    bail!("File changed after the rewind: {rel}. Nothing was restored.");
+                }
+            }
+        }
+        let mut actions = Vec::new();
+        for rel in &backup.paths {
+            if self
+                .tree_entry(&shadow, &backup.before_commit, rel)?
+                .is_some()
+            {
                 let existed = self.workdir.join(rel).exists();
                 let lit = format!(":(literal){rel}");
                 self.run_git(&shadow, &["checkout", &backup.before_commit, "--", &lit])?;
@@ -849,7 +760,7 @@ impl SnapshotManager {
     fn remove_file_and_empty_parents(&self, rel: &str) -> Result<()> {
         let target = self.workdir.join(rel);
         if target.exists() || fs::symlink_metadata(&target).is_ok() {
-            let _ = fs::remove_file(&target);
+            fs::remove_file(&target)?;
         }
         let mut parent = target.parent();
         while let Some(dir) = parent {
@@ -870,34 +781,71 @@ impl SnapshotManager {
         Ok(())
     }
 
+    fn check_for_overlap(&self, slice: &[SnapshotEntry]) -> Result<()> {
+        let Some(root) = self
+            .session_dir
+            .parent()
+            .filter(|p| p.ends_with("sessions"))
+        else {
+            return Ok(());
+        };
+        for peer in fs::read_dir(root)? {
+            let peer = peer?;
+            if !peer.file_type()?.is_dir() || peer.path() == self.session_dir {
+                continue;
+            }
+            let Ok(Some(cfg)) =
+                read_optional_json::<serde_json::Value>(&peer.path().join("config.json"))
+            else {
+                continue;
+            };
+            let Some(workdir) = cfg.get("workdir").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            if fs::canonicalize(workdir).ok().as_ref() != Some(&self.workdir) {
+                continue;
+            }
+            let others: Vec<SnapshotEntry> =
+                read_optional_json(&peer.path().join("snapshots.json"))?.unwrap_or_default();
+            for other in others {
+                if other.owner != peer.file_name().to_string_lossy() {
+                    continue;
+                }
+                if slice.iter().any(|turn| {
+                    turn.commit != other.commit
+                        && other.time < turn.end_time.unwrap_or(f64::INFINITY)
+                        && turn.time < other.end_time.unwrap_or(f64::INFINITY)
+                }) {
+                    bail!("Another session worked in this folder during the turn. Review the changes in Git.");
+                }
+            }
+        }
+        Ok(())
+    }
+
     fn plan_multi_turn_rewind(
         &self,
         shadow: &Path,
         slice: &[SnapshotEntry],
+        selected: Option<&[String]>,
     ) -> Result<(String, Vec<PlannedStep>)> {
         if slice.is_empty() {
             return Ok((String::new(), Vec::new()));
         }
+        if slice
+            .iter()
+            .any(|entry| entry.end.as_deref().is_none_or(str::is_empty))
+        {
+            bail!("Missing turn end. Review the diff and restore individual changes in Git.");
+        }
+        self.check_for_overlap(slice)?;
         let now_commit = self.stage_and_commit(shadow, "before safe restore")?;
         let mut owned_paths = std::collections::BTreeSet::new();
-
         for entry in slice {
-            let end_c = entry.end.as_deref().unwrap_or(&now_commit);
-            let diff_out = String::from_utf8_lossy(&self.run_git(
-                shadow,
-                &[
-                    "diff",
-                    "--name-status",
-                    "--no-renames",
-                    &entry.commit,
-                    end_c,
-                ],
-            )?)
-            .to_string();
-            for line in diff_out.lines() {
-                if let Some((_, rel_path)) = line.split_once('\t') {
-                    validate_safe_rel_path(&self.workdir, rel_path)?;
-                    owned_paths.insert(rel_path.to_string());
+            for (_, rel) in self.changed_paths(shadow, &entry.commit, entry.end.as_deref())? {
+                if selected.is_none_or(|paths| paths.contains(&rel)) {
+                    validate_safe_rel_path(&self.workdir, &rel)?;
+                    owned_paths.insert(rel);
                 }
             }
         }
@@ -906,7 +854,7 @@ impl SnapshotManager {
         let mut steps = Vec::new();
 
         for path in owned_paths {
-            let now_oid = self.blob_oid(shadow, &now_commit, &path);
+            let now_oid = self.tree_entry(shadow, &now_commit, &path)?;
             let mut cur_target = match &now_oid {
                 Some(oid) => PlannedTarget::Commit {
                     commit: now_commit.clone(),
@@ -917,9 +865,9 @@ impl SnapshotManager {
             let mut how = StepHow::Restore;
 
             for entry in slice.iter().rev() {
-                let end_c = entry.end.as_deref().unwrap_or(&now_commit);
-                let before_oid = self.blob_oid(shadow, &entry.commit, &path);
-                let after_oid = self.blob_oid(shadow, end_c, &path);
+                let end_c = entry.end.as_deref().context("missing turn end")?;
+                let before_oid = self.tree_entry(shadow, &entry.commit, &path)?;
+                let after_oid = self.tree_entry(shadow, end_c, &path)?;
                 if before_oid == after_oid {
                     continue;
                 }
@@ -945,6 +893,18 @@ impl SnapshotManager {
                     continue;
                 }
 
+                let plain =
+                    |entry: &Option<String>| entry.as_deref().is_some_and(|e| e.starts_with("100"));
+                let can_merge = plain(&before_oid)
+                    && before_oid
+                        .as_deref()
+                        .and_then(|e| e.split_once(' '))
+                        .map(|pair| pair.0)
+                        == after_oid
+                            .as_deref()
+                            .and_then(|e| e.split_once(' '))
+                            .map(|pair| pair.0)
+                    && plain(&now_oid);
                 let cur_bytes = match &cur_target {
                     PlannedTarget::Absent => None,
                     PlannedTarget::Commit { commit, .. } => self.read_blob(shadow, commit, &path),
@@ -955,7 +915,7 @@ impl SnapshotManager {
 
                 let merged_opt = match (cur_bytes, after_bytes, before_bytes) {
                     (Some(c), Some(a), Some(b))
-                        if !c.contains(&0) && !a.contains(&0) && !b.contains(&0) =>
+                        if can_merge && !c.contains(&0) && !a.contains(&0) && !b.contains(&0) =>
                     {
                         self.merge_three_blobs(shadow, &c, &a, &b)?
                     }
@@ -967,7 +927,7 @@ impl SnapshotManager {
                     how = StepHow::Kept;
                 } else {
                     how = StepHow::Conflict;
-                    cur_target = match self.blob_oid(shadow, first_commit, &path) {
+                    cur_target = match self.tree_entry(shadow, first_commit, &path)? {
                         Some(oid) => PlannedTarget::Commit {
                             commit: first_commit.clone(),
                             oid,
@@ -1046,13 +1006,13 @@ fn count_line_deltas(old_bytes: &[u8], new_bytes: &[u8]) -> (usize, usize) {
     let a = &old_lines[prefix..old_end];
     let b = &new_lines[prefix..new_end];
     if a.is_empty() {
-        return (b.len(), 0);
+        return (0, b.len());
     }
     if b.is_empty() {
-        return (0, a.len());
+        return (a.len(), 0);
     }
     if a.len().saturating_mul(b.len()) > 4_000_000 {
-        return (b.len(), a.len());
+        return (a.len(), b.len());
     }
     let mut prev = vec![0usize; b.len() + 1];
     let mut curr = vec![0usize; b.len() + 1];
@@ -1129,13 +1089,24 @@ fn validate_safe_rel_path(workdir: &Path, rel: &str) -> Result<()> {
             _ => {}
         }
     }
+    if rel.is_empty() || p == Path::new(".") {
+        bail!("invalid file path in snapshot");
+    }
     let full = workdir.join(p);
-    if let Some(parent) = full.parent() {
-        if parent.exists() {
-            let canon_parent = fs::canonicalize(parent)?;
-            if !canon_parent.starts_with(workdir) {
-                bail!("refusing symlink escape outside workdir: {rel}");
+    let mut current = workdir.to_path_buf();
+    for component in p.components() {
+        current.push(component);
+        match fs::symlink_metadata(&current) {
+            Ok(meta) if current != full && !meta.is_dir() => {
+                bail!("refusing restore through a non-directory: {rel}")
             }
+            Ok(meta)
+                if meta.is_dir() && (current == full || current.join(".git").try_exists()?) =>
+            {
+                bail!("refusing to replace a directory or nested repository: {rel}")
+            }
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => return Err(err.into()),
+            _ => {}
         }
     }
     Ok(())

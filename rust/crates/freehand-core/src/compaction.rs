@@ -206,7 +206,7 @@ pub fn estimate_compaction_tokens(val: &Value) -> u64 {
             _ => 0,
         }
     }
-    ((count_chars(val) + 3) / 4) as u64
+    count_chars(val).div_ceil(4) as u64
 }
 
 fn content_plain_text(content: Option<&Value>) -> String {
@@ -390,8 +390,7 @@ pub fn prepare_compaction(
 
     let cut = *candidates.last()?;
     let turn_start = (start..=cut)
-        .filter(|&idx| is_user_turn_start(&items[idx]))
-        .next_back()
+        .rfind(|&idx| is_user_turn_start(&items[idx]))
         .unwrap_or(start);
     let split = !is_user_turn_start(&items[cut]) && turn_start < cut;
 

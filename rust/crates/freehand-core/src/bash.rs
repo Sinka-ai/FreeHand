@@ -117,6 +117,7 @@ const HALF_READ_BYTES: usize = 2_000_000;
 /// Executes `bash -lc <command>` with file-backed stdout/stderr (so detached `nohup CMD > LOG 2>&1 &` jobs
 /// return immediately without holding pipes open), process-group `SIGKILL` on timeout/cancel, live output tailing,
 /// and Freehand's exact 2-stage middle truncation.
+#[allow(clippy::too_many_arguments)]
 pub async fn execute_bash(
     args: &BashArgs,
     workdir: &Path,
@@ -127,6 +128,9 @@ pub async fn execute_bash(
     live_tx: Option<mpsc::UnboundedSender<String>>,
     cancel: CancellationToken,
 ) -> Result<BashOutcome> {
+    if cancel.is_cancelled() {
+        anyhow::bail!("interrupted before bash execution");
+    }
     let outputs_dir = session_dir.join("log").join("outputs");
     fs::create_dir_all(&outputs_dir)?;
     let out_path = outputs_dir.join(format!("t{turn:03}_c{call_index}.txt"));
@@ -292,7 +296,7 @@ pub fn read_and_truncate_output(
     let stage1 = if payload_len <= MAX_READ_BYTES {
         f.seek(SeekFrom::Start(header_len))?;
         let mut buf = Vec::with_capacity(payload_len as usize);
-        f.read_to_end(&mut buf)?;
+        f.take(payload_len).read_to_end(&mut buf)?;
         String::from_utf8_lossy(&buf).to_string()
     } else {
         let mut head = vec![0u8; HALF_READ_BYTES];
@@ -332,4 +336,20 @@ pub fn truncate_middle(text: &str, max_chars: usize, full_output_path: &Path) ->
         "{head}\n…[{removed} chars truncated; full output: {}]…\n{tail}",
         full_output_path.display()
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_before_launch_leaves_output_files_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let args = parse_bash_args(r#"{"command":"true"}"#, 1).unwrap();
+        let result = execute_bash(&args, dir.path(), dir.path(), 1, 1, 100, None, cancel).await;
+        assert!(result.is_err());
+        assert!(!dir.path().join("log").exists());
+    }
 }

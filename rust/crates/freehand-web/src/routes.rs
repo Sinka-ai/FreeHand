@@ -1,8 +1,7 @@
 use crate::assets::{lookup_static_asset, render_index_html};
 use crate::controller::{
     build_rich_history, decode_base64_image_payload, describe_service_and_account,
-    is_valid_picture_filename, paginate_session_history, picture_mime_from_filename, ControllerHub,
-    SessionController,
+    paginate_session_history, picture_mime_from_filename, ControllerHub, SessionController,
 };
 use crate::html_preview::{is_html_file, HtmlPreviewHub};
 use crate::security::{
@@ -423,12 +422,7 @@ async fn handle_state(
     let effort = dummy_cfg.reasoning_effort.clone();
     let md = lookup_model_metadata(&model);
 
-    let creds = list_credential_statuses();
-    let ready = creds.iter().any(|c| c.present)
-        || compute_connection_credential(&eff_conn)
-            .get("ready")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
+    let ready = compute_connection_credential(&eff_conn)["ready"] == true;
 
     let (service_name, _) = describe_service_and_account(&dummy_cfg, &AuthStore::load());
 
@@ -858,7 +852,7 @@ fn build_settings_json(st: &AppState, cwd: &Path) -> Value {
         "values": {
             "show_thinking": user_cfg.show_thinking.unwrap_or_else(|| "titles".into()),
             "web_theme": user_cfg.web_theme.unwrap_or_else(|| "dark".into()),
-            "notify": user_cfg.notify.unwrap_or(true),
+            "notify": user_cfg.notify.as_deref().unwrap_or("bell"),
             "progress_updates": user_cfg.progress_updates.unwrap_or(true),
             "next_question": user_cfg.next_question.unwrap_or(false),
         },
@@ -1077,27 +1071,40 @@ async fn handle_session_queued_image(
     serve_stored_session_picture(&st, &sid, &name, true)
 }
 
-fn serve_stored_session_picture(st: &AppState, sid: &str, name: &str, queued: bool) -> Response {
-    if !is_valid_picture_filename(name) {
-        return api_error(StatusCode::NOT_FOUND, "not_found", "No such image.");
-    }
-    let Some(mime) = picture_mime_from_filename(name) else {
-        return api_error(StatusCode::NOT_FOUND, "not_found", "No such image.");
+fn read_stored_picture(
+    session: &Path,
+    name: &str,
+    queued: bool,
+) -> Option<(Vec<u8>, &'static str)> {
+    let mime = picture_mime_from_filename(name)?;
+    let mut dir = session.to_owned();
+    let parts: &[&str] = if queued {
+        &[".state", "queue", "images"]
+    } else {
+        &["images"]
     };
+    for part in parts {
+        dir.push(part);
+        if !fs::symlink_metadata(&dir).ok()?.is_dir() {
+            return None;
+        }
+    }
+    let file = dir.join(name);
+    let meta = fs::symlink_metadata(&file).ok()?;
+    if !meta.is_file() || meta.len() > MAX_IMAGE_BYTES as u64 {
+        return None;
+    }
+    let bytes = fs::read(file).ok()?;
+    let (_, actual) = crate::controller::detect_image_ext_and_mime(&bytes)?;
+    (actual == mime).then_some((bytes, mime))
+}
+
+fn serve_stored_session_picture(st: &AppState, sid: &str, name: &str, queued: bool) -> Response {
     let Ok(ctrl) = st.hub.get_or_load(sid) else {
         return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found.");
     };
     let sess_dir = ctrl.inner.lock().unwrap().session.dir.clone();
-    let img_path = if queued {
-        sess_dir
-            .join(".state")
-            .join("queue")
-            .join("images")
-            .join(name)
-    } else {
-        sess_dir.join("images").join(name)
-    };
-    let Ok(bytes) = fs::read(&img_path) else {
+    let Some((bytes, mime)) = read_stored_picture(&sess_dir, name, queued) else {
         return api_error(StatusCode::NOT_FOUND, "not_found", "No such image.");
     };
     let mut resp = Response::new(Body::from(bytes));
@@ -1282,7 +1289,7 @@ async fn handle_session_rewind_preview(
         );
     };
 
-    let (workdir, snaps, msgs_len) = {
+    let (workdir, snaps, messages) = {
         let g = ctrl.inner.lock().unwrap();
         if g.busy {
             return api_error(
@@ -1293,11 +1300,10 @@ async fn handle_session_rewind_preview(
         }
         let wd = PathBuf::from(&g.session.config.workdir);
         let sm = SnapshotManager::new(&wd, &g.session.dir, &g.session.id);
-        let mlen = g.session.load_messages_index().len();
-        (wd, sm, mlen)
+        (wd, sm, g.session.load_messages_index())
     };
 
-    if turn_n >= msgs_len {
+    if turn_n >= messages.len() {
         return api_error(
             StatusCode::CONFLICT,
             "refused",
@@ -1316,7 +1322,16 @@ async fn handle_session_rewind_preview(
             "off": reason,
         }));
     }
-    match snaps.rewind_preview(turn_n) {
+    let Some(commit) = messages[turn_n]
+        .commit
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+    else {
+        return json_ok(
+            json!({ "files": [], "off": "No saved file checkpoint for this message." }),
+        );
+    };
+    match snaps.rewind_preview_commit(commit) {
         Ok(files) => json_ok(json!({ "files": files })),
         Err(e) => json_ok(json!({
             "files": [],
@@ -1743,7 +1758,7 @@ async fn handle_workbench_get(
                 "version": VERSION,
                 "pid": std::process::id(),
                 "started": st.started_at,
-                "busy": st.hub.any_busy(),
+                "busy": st.hub.any_busy() || st.terminals.any_running(),
                 "build": st.build_id,
                 "home": freehand_home().to_string_lossy(),
                 "git": true,
@@ -1756,7 +1771,10 @@ async fn handle_workbench_get(
         }
         "connections" => json_ok(connections_overview()),
         "trash" => json_ok(json!({ "items": load_trashed_sessions() })),
-        "workspaces" => json_ok(list_workspaces()),
+        "workspaces" => match list_workspaces() {
+            Ok(data) => json_ok(data),
+            Err(err) => workbench_err_response(err),
+        },
         "usage" | "tasks" => {
             let items: Vec<Value> = list_all_sessions()
                 .into_iter()
@@ -1845,7 +1863,10 @@ async fn handle_workbench_get(
             let p = q.get("path").map(|s| s.as_str()).unwrap_or("");
             let staged = q.get("staged").map(|s| s == "1").unwrap_or(false);
             let untracked = q.get("untracked").map(|s| s == "1").unwrap_or(false);
-            json_ok(git_diff_file_json(&dir, p, staged, untracked))
+            match git_diff_file_json(&dir, p, staged, untracked) {
+                Ok(v) => json_ok(v),
+                Err(e) => workbench_err_response(e),
+            }
         }
         "git-commit" => {
             let dir = resolve_workbench_dir(&st, &q);
@@ -1949,13 +1970,20 @@ async fn handle_workbench_post(
         "terminal" => {
             let sid = body.get("session").and_then(|s| s.as_str()).unwrap_or("");
             let act = body.get("action").and_then(|a| a.as_str()).unwrap_or("");
+            let tid = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if act != "start" && !st.terminals.exists_for_owner(tid, sid) {
+                return api_error(
+                    StatusCode::NOT_FOUND,
+                    "term_err",
+                    "No such terminal in this session.",
+                );
+            }
             match act {
                 "start" => {
-                    let cwd = st
-                        .hub
-                        .get_or_load(sid)
-                        .map(|c| PathBuf::from(&c.inner.lock().unwrap().session.config.workdir))
-                        .unwrap_or_else(|_| st.launch_cwd.clone());
+                    let Ok(ctrl) = st.hub.get_or_load(sid) else {
+                        return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
+                    };
+                    let cwd = PathBuf::from(&ctrl.inner.lock().unwrap().session.config.workdir);
                     let name = body.get("name").and_then(|v| v.as_str());
                     let cmd = body.get("command").and_then(|v| v.as_str());
                     match st.terminals.start(sid, &cwd, name, cmd).await {
@@ -1964,7 +1992,6 @@ async fn handle_workbench_post(
                     }
                 }
                 "input" => {
-                    let tid = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
                     let txt = body.get("text").and_then(|v| v.as_str()).unwrap_or("");
                     match st.terminals.write_input(tid, txt).await {
                         Ok(()) => json_ok(json!({ "ok": true })),
@@ -1972,7 +1999,6 @@ async fn handle_workbench_post(
                     }
                 }
                 "resize" => {
-                    let tid = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
                     let rows = body.get("rows").and_then(|v| v.as_u64()).unwrap_or(24) as u16;
                     let cols = body.get("cols").and_then(|v| v.as_u64()).unwrap_or(80) as u16;
                     match st.terminals.resize(tid, rows, cols) {
@@ -1981,7 +2007,6 @@ async fn handle_workbench_post(
                     }
                 }
                 "close" => {
-                    let tid = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
                     st.terminals.close(tid).await;
                     json_ok(json!({ "ok": true }))
                 }
@@ -1993,7 +2018,24 @@ async fn handle_workbench_post(
             }
         }
         "git" => {
-            let cwd = resolve_workbench_dir_from_body(&st, &body);
+            let cwd = if let Some(sid) = body["session"].as_str().filter(|s| !s.is_empty()) {
+                let Ok(ctrl) = st.hub.get_or_load(sid) else {
+                    return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
+                };
+                let path = PathBuf::from(&ctrl.inner.lock().unwrap().session.config.workdir);
+                path
+            } else if let Some(folder) = body["folder"].as_str().filter(|s| !s.is_empty()) {
+                PathBuf::from(folder)
+            } else {
+                return api_error(StatusCode::CONFLICT, "refused", "Choose a project first.");
+            };
+            if st.hub.any_busy_in_workdir(&cwd, None) {
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "folder_busy",
+                    "A session is working in this folder.",
+                );
+            }
             match execute_git_action(&cwd, &body) {
                 Ok(v) => json_ok(v),
                 Err(e) => api_error(StatusCode::CONFLICT, "refused", e.to_string()),
@@ -2024,11 +2066,18 @@ async fn handle_workbench_post(
                     g.busy,
                 )
             };
-            if busy {
+            if busy || st.hub.any_busy_in_workdir(&workdir, None) {
                 return api_error(
                     StatusCode::CONFLICT,
                     "refused",
                     "This waits until the model is done.",
+                );
+            }
+            if is_promote && body["move"] == true && st.terminals.has_running_for_owner(sid) {
+                return api_error(
+                    StatusCode::CONFLICT,
+                    "refused",
+                    "Close the terminal before moving these files.",
                 );
             }
             match save_as_or_promote(is_promote, &workdir, proj.as_deref(), &body) {
@@ -2046,10 +2095,29 @@ async fn handle_workbench_post(
             api_error(StatusCode::BAD_REQUEST, "missing_id", "Missing id")
         }
         "purge" => {
-            if let Some(sid) = body.get("id").and_then(|v| v.as_str()) {
-                if !sid.contains('/') && !sid.contains('\\') && sid != "." && sid != ".." {
-                    let _ = fs::remove_dir_all(freehand_home().join("trash").join(sid));
-                }
+            let sid = body["id"].as_str().unwrap_or_default();
+            if sid.is_empty()
+                || sid == "."
+                || sid == ".."
+                || sid.contains(['/', '\\'])
+                || body["confirm"] != sid
+            {
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "workbench",
+                    "Confirm the session ID to delete it.",
+                );
+            }
+            let target = freehand_home().join("trash").join(sid);
+            if target.is_symlink() || !target.join("session.json").is_file() {
+                return api_error(
+                    StatusCode::NOT_FOUND,
+                    "not_found",
+                    "No such session in Trash.",
+                );
+            }
+            if let Err(e) = fs::remove_dir_all(target) {
+                return api_error(StatusCode::CONFLICT, "refused", e.to_string());
             }
             json_ok(json!({ "ok": true }))
         }
@@ -2112,13 +2180,24 @@ async fn handle_trust(
     if let Err(resp) = st.security.verify_post(&headers) {
         return resp;
     }
-    if let Some(cwd_str) = body.get("cwd").and_then(|v| v.as_str()) {
-        let trusted = body
-            .get("trusted")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        let mut cfg = UserConfig::load();
-        let _ = cfg.set_project_trust(Path::new(cwd_str), trusted);
+    let (Some(cwd_str), Some(trusted)) = (body["cwd"].as_str(), body["trusted"].as_bool()) else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "bad_setting",
+            "Choose whether to trust this project.",
+        );
+    };
+    if !Path::new(cwd_str).is_dir() {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Project folder not found.",
+        );
+    }
+    if let Err(e) = UserConfig::try_load()
+        .and_then(|mut cfg| cfg.set_project_trust(Path::new(cwd_str), trusted))
+    {
+        return api_error(StatusCode::CONFLICT, "refused", e.to_string());
     }
     json_ok(json!({ "ok": true }))
 }
@@ -2157,6 +2236,13 @@ async fn handle_create_session(
     };
 
     if let Some(ref c) = cwd_opt {
+        if !c.is_dir() {
+            return api_error(
+                StatusCode::NOT_FOUND,
+                "not_found",
+                "Project folder not found.",
+            );
+        }
         let user_cfg = UserConfig::load();
         if user_cfg.is_project_trusted(c).is_none() {
             let proj = find_git_root(c).unwrap_or_else(|| c.clone());
@@ -2184,7 +2270,10 @@ async fn handle_create_session(
             match create_new_worktree(&base_cwd, branch, base) {
                 Ok(new_wt) => {
                     let mut cfg = UserConfig::load();
-                    let _ = cfg.set_project_trust(&new_wt, true);
+                    let trusted = cfg.is_project_trusted(&base_cwd).unwrap_or(false);
+                    if let Err(e) = cfg.set_project_trust(&new_wt, trusted) {
+                        return api_error(StatusCode::CONFLICT, "refused", e.to_string());
+                    }
                     cwd_opt = Some(new_wt);
                 }
                 Err(e) => return api_error(StatusCode::CONFLICT, "refused", e.to_string()),
@@ -2234,16 +2323,26 @@ async fn handle_projects(
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     let canon = fs::canonicalize(path_str).unwrap_or_else(|_| PathBuf::from(path_str));
+    if path_str.is_empty() || (!remove && !canon.is_dir()) {
+        return api_error(
+            StatusCode::NOT_FOUND,
+            "not_found",
+            "Project folder not found.",
+        );
+    }
     let key = canon.to_string_lossy().to_string();
-    let mut cfg = UserConfig::load();
+    let mut cfg = match UserConfig::try_load() {
+        Ok(cfg) => cfg,
+        Err(e) => return api_error(StatusCode::CONFLICT, "refused", e.to_string()),
+    };
     if remove {
         cfg.projects.remove(&key);
     } else {
-        cfg.projects
-            .entry(key.clone())
-            .or_insert_with(|| Value::String("trusted".into()));
+        cfg.projects.entry(key.clone()).or_insert(Value::Null);
     }
-    let _ = cfg.save();
+    if let Err(e) = cfg.save() {
+        return api_error(StatusCode::CONFLICT, "refused", e.to_string());
+    }
     json_ok(json!({ "path": key }))
 }
 
@@ -2255,32 +2354,48 @@ async fn handle_post_settings(
     if let Err(resp) = st.security.verify_post(&headers) {
         return resp;
     }
-    let mut cfg = UserConfig::load();
-    if let Some(key) = body.get("key").and_then(|k| k.as_str()) {
-        let val = body.get("value");
-        match key {
-            "web_theme" => cfg.web_theme = val.and_then(|v| v.as_str()).map(|s| s.to_string()),
-            "show_thinking" => {
-                cfg.show_thinking = val.and_then(|v| v.as_str()).map(|s| s.to_string())
-            }
-            "notify" => {
-                cfg.notify = match val {
-                    Some(Value::Bool(b)) => Some(*b),
-                    Some(Value::String(s)) => Some(s != "off"),
-                    _ => None,
-                }
-            }
-            "progress_updates" => cfg.progress_updates = val.and_then(|v| v.as_bool()),
-            "next_question" => cfg.next_question = val.and_then(|v| v.as_bool()),
-            _ => {
-                return api_error(
-                    StatusCode::BAD_REQUEST,
-                    "bad_setting",
-                    format!("{key} cannot be set here."),
-                );
-            }
+    let mut cfg = match UserConfig::try_load() {
+        Ok(cfg) => cfg,
+        Err(e) => return api_error(StatusCode::CONFLICT, "refused", e.to_string()),
+    };
+    let key = body["key"].as_str().unwrap_or_default();
+    let Some(value) = body.get("value") else {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "bad_setting",
+            "Missing setting value.",
+        );
+    };
+    let text = value.as_str();
+    match key {
+        "web_theme" if value.is_null() || matches!(text, Some("light" | "dark" | "system")) => {
+            cfg.web_theme = text.map(String::from);
         }
-        let _ = cfg.save();
+        "show_thinking" if value.is_null() || matches!(text, Some("titles" | "full" | "off")) => {
+            cfg.show_thinking = text.map(String::from);
+        }
+        "notify" if value.is_null() || matches!(text, Some("bell" | "system" | "off")) => {
+            cfg.notify = text.map(String::from);
+        }
+        "notify" if value.is_boolean() => {
+            cfg.notify = Some(if value == true { "system" } else { "off" }.to_owned());
+        }
+        "progress_updates" if value.is_null() || value.is_boolean() => {
+            cfg.progress_updates = value.as_bool()
+        }
+        "next_question" if value.is_null() || value.is_boolean() => {
+            cfg.next_question = value.as_bool()
+        }
+        _ => {
+            return api_error(
+                StatusCode::BAD_REQUEST,
+                "bad_setting",
+                "Invalid setting or value.",
+            )
+        }
+    }
+    if let Err(e) = cfg.save() {
+        return api_error(StatusCode::CONFLICT, "refused", e.to_string());
     }
     json_ok(build_settings_json(&st, &st.launch_cwd))
 }
@@ -2709,21 +2824,7 @@ async fn handle_session_message(
             let Some(pic_name) = pic_val.as_str() else {
                 continue;
             };
-            if !is_valid_picture_filename(pic_name) {
-                return api_error(
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    "An image of that message is no longer there.",
-                );
-            }
-            let Some(mime) = picture_mime_from_filename(pic_name) else {
-                return api_error(
-                    StatusCode::NOT_FOUND,
-                    "not_found",
-                    "An image of that message is no longer there.",
-                );
-            };
-            let Ok(bytes) = fs::read(sess_dir.join("images").join(pic_name)) else {
+            let Some((bytes, mime)) = read_stored_picture(&sess_dir, pic_name, false) else {
                 return api_error(
                     StatusCode::NOT_FOUND,
                     "not_found",
@@ -2810,6 +2911,13 @@ async fn handle_session_undo(
             g.session.config.provider.clone(),
         )
     };
+    if st.hub.any_busy_in_workdir(&snaps.workdir, Some(&ctrl.id)) {
+        return api_error(
+            StatusCode::CONFLICT,
+            "folder_busy",
+            "Another conversation is working in this folder.",
+        );
+    }
     match snaps.undo(false) {
         Ok(outcome) => {
             if !outcome.files.is_empty() {
@@ -2927,11 +3035,7 @@ async fn handle_session_rewind(
     let mut overwritten: Vec<String> = Vec::new();
 
     if want_code {
-        let target_commit = target_msg
-            .commit
-            .clone()
-            .filter(|c| !c.trim().is_empty())
-            .or_else(|| snaps.load_entries().get(turn_n).map(|e| e.commit.clone()));
+        let target_commit = target_msg.commit.clone().filter(|c| !c.trim().is_empty());
 
         match target_commit {
             Some(ref commit) if snaps.disabled_reason.is_none() => {
@@ -2961,14 +3065,13 @@ async fn handle_session_rewind(
                     }
                 }
             }
-            _ if !want_conv => {
+            _ => {
                 return api_error(
                     StatusCode::CONFLICT,
                     "refused",
                     "No saved file checkpoint for this message.",
                 );
             }
-            _ => {}
         }
     }
 
@@ -3053,6 +3156,13 @@ async fn handle_session_revert_files(
         )
     };
 
+    if st.hub.any_busy_in_workdir(&snaps.workdir, Some(&ctrl.id)) {
+        return api_error(
+            StatusCode::CONFLICT,
+            "folder_busy",
+            "Another conversation is working in this folder.",
+        );
+    }
     match snaps.revert_specific_files(&paths) {
         Ok(outcome) => {
             if !outcome.files.is_empty() {
@@ -3114,6 +3224,13 @@ async fn handle_session_put_back(
         )
     };
 
+    if st.hub.any_busy_in_workdir(&snaps.workdir, Some(&ctrl.id)) {
+        return api_error(
+            StatusCode::CONFLICT,
+            "folder_busy",
+            "Another conversation is working in this folder.",
+        );
+    }
     match snaps.put_back() {
         Ok(outcome) => {
             if !outcome.files.is_empty() {
@@ -3243,13 +3360,22 @@ async fn handle_session_delete(
             "Close this conversation's integrated terminals before deleting it.",
         );
     }
-    if let Ok(ctrl) = st.hub.get_or_load(&sid) {
-        ctrl.invalidate_suggestion();
-        ctrl.interrupt();
-        ctrl.emit(json!({ "type": "deleted" }));
+    let Ok(ctrl) = st.hub.get_or_load(&sid) else {
+        return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
+    };
+    if ctrl.inner.lock().unwrap().busy {
+        return api_error(
+            StatusCode::CONFLICT,
+            "busy",
+            "Stop the current turn before deleting this session.",
+        );
     }
+    ctrl.invalidate_suggestion();
+    if let Err(e) = trash_session(&sid) {
+        return api_error(StatusCode::CONFLICT, "refused", e.to_string());
+    }
+    ctrl.emit(json!({ "type": "deleted" }));
     st.hub.remove(&sid);
-    let _ = trash_session(&sid);
     json_ok(json!({ "ok": true }))
 }
 
@@ -3357,26 +3483,26 @@ async fn handle_session_unqueue(
         .get("queue_id")
         .and_then(|v| v.as_str())
         .filter(|s| !s.is_empty());
-    let mut removed_text = String::new();
-    let mut removed_id = None;
-    {
+    let removed = {
         let mut g = ctrl.inner.lock().unwrap();
-        if let Some(target_id) = qid {
-            if let Some(pos) = g.queue.iter().position(|m| m.id == target_id) {
-                let m = g.queue.remove(pos).unwrap();
-                removed_text = m.text;
-                removed_id = Some(m.id);
-            }
-        } else if let Some(m) = g.queue.pop_back() {
-            removed_text = m.text;
-            removed_id = Some(m.id);
-        }
-    }
+        let pos = g.queue.iter().rposition(|m| match qid {
+            Some(id) => m.id == id,
+            None => body["text"] == m.text,
+        });
+        pos.and_then(|idx| g.queue.remove(idx))
+    };
+    let Some(removed) = removed else {
+        return api_error(
+            StatusCode::CONFLICT,
+            "refused",
+            "This message is no longer waiting.",
+        );
+    };
     let state_val = ctrl.state_json();
     ctrl.emit(json!({
         "type": "unqueued",
-        "text": removed_text,
-        "queue_id": removed_id,
+        "text": removed.text,
+        "queue_id": removed.id,
         "state": state_val,
     }));
     json_ok(json!({ "state": state_val }))
@@ -3670,7 +3796,10 @@ async fn handle_desktop_post(
             }
         }
         "check-updates" => json_ok(json!({
-            "message": format!("Freehand Rust + Tauri v{} is up to date.", VERSION)
+            "message": format!(
+                "Freehand Rust + Tauri v{}. Check for updates at https://github.com/Sinka-ai/FreeHand/releases/latest",
+                VERSION
+            )
         })),
         _ => json_ok(json!({ "ok": true })),
     }

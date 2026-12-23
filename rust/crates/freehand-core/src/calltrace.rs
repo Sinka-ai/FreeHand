@@ -1,6 +1,6 @@
 use crate::config::{ensure_dir_0700, freehand_home};
 use crate::providers::TokenUsage;
-use crate::session::{now_unix, SessionHandle};
+use crate::session::{now_unix, resolve_unique_dir};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -502,36 +502,13 @@ impl TraceReader {
 }
 
 fn resolve_session_trace_dir(session_id_or_prefix: &str) -> Result<(String, PathBuf)> {
-    let direct = trace_dir_for_session(session_id_or_prefix);
-    if direct.is_dir() {
-        return Ok((session_id_or_prefix.to_string(), direct));
-    }
-    if let Ok(sess) = SessionHandle::load_by_id_or_prefix(session_id_or_prefix) {
-        let tdir = trace_dir_for_path(&sess.dir);
-        return Ok((sess.id, tdir));
-    }
-    // Prefix search directly in ~/.freehand/trace/
-    let trace_root = freehand_home().join("trace");
-    if let Ok(entries) = fs::read_dir(&trace_root) {
-        let mut matches: Vec<(String, PathBuf)> = entries
-            .flatten()
-            .filter_map(|e| {
-                let name = e.file_name().to_string_lossy().to_string();
-                if name.starts_with(session_id_or_prefix) && e.path().is_dir() {
-                    Some((name, e.path()))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        matches.sort_by(|a, b| a.0.cmp(&b.0));
-        if let Some(found) = matches.pop() {
-            return Ok(found);
-        }
-    }
-    Err(anyhow!(
-        "no call trace found for session '{session_id_or_prefix}'"
-    ))
+    let path = resolve_unique_dir(&freehand_home().join("trace"), session_id_or_prefix)?;
+    let id = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .context("invalid trace ID")?
+        .to_owned();
+    Ok((id, path))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

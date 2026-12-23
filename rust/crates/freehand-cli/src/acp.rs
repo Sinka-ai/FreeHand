@@ -12,7 +12,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{
+    AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -723,7 +725,6 @@ impl AcpServer {
                         .join("\n")
                 );
                 turn_input.text = format!("{mcp_note}{}", turn_input.text);
-                entry.announce_mcp_on_first_turn = false;
             }
             let tok = CancellationToken::new();
             entry.active_cancel = Some(tok.clone());
@@ -733,15 +734,25 @@ impl AcpServer {
 
         let server = self.clone();
         tokio::spawn(async move {
-            // Check credentials upfront so missing credentials return -32000 cleanly
-            if freehand_core::auth::resolve_credential(&session_snapshot.config)
-                .await
-                .is_err()
-            {
+            let authenticated = tokio::select! {
+                biased;
+                _ = cancel_tok.cancelled() => false,
+                result = freehand_core::auth::resolve_credential(&session_snapshot.config) => result.is_ok(),
+            };
+            if !authenticated || cancel_tok.is_cancelled() {
                 {
                     let mut entry = entry_arc.lock().unwrap();
                     entry.active_cancel = None;
                     entry.cancelled_by_client = false;
+                }
+                if cancel_tok.is_cancelled() {
+                    server.finish_request(
+                        id_val,
+                        id_key.as_deref(),
+                        "result",
+                        json!({ "stopReason": "cancelled" }),
+                    );
+                    return;
                 }
                 server.finish_request(
                     id_val,
@@ -928,6 +939,7 @@ impl AcpServer {
                 }
             });
 
+            entry_arc.lock().unwrap().announce_mcp_on_first_turn = false;
             let turn_res = agent
                 .run_turn(Some(turn_input), Some(ev_tx), cancel_tok.clone())
                 .await;
@@ -1504,34 +1516,61 @@ where
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Value>();
     let writer_handle = tokio::spawn(async move {
         while let Some(msg) = out_rx.recv().await {
-            if let Ok(mut line) = serde_json::to_vec(&msg) {
-                line.push(b'\n');
-                if writer.write_all(&line).await.is_err() {
-                    break;
-                }
-                if writer.flush().await.is_err() {
-                    break;
-                }
-            }
+            let mut line = serde_json::to_vec(&msg)?;
+            line.push(b'\n');
+            writer.write_all(&line).await?;
+            writer.flush().await?;
         }
+        Ok::<(), anyhow::Error>(())
     });
 
     let server = AcpServer::new(out_tx, overrides);
-    let mut line_buf = String::new();
-
-    loop {
-        line_buf.clear();
-        let n = reader.read_line(&mut line_buf).await?;
-        if n == 0 {
-            break;
+    let incoming = async {
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let n = (&mut reader)
+                .take(MAX_ACP_LINE_BYTES as u64 + 1)
+                .read_until(b'\n', &mut line)
+                .await?;
+            if n == 0 {
+                return Ok(());
+            }
+            if n > MAX_ACP_LINE_BYTES {
+                server.send_wire(json!({
+                    "jsonrpc": "2.0", "id": null,
+                    "error": { "code": -32600, "message": "ACP message exceeds 16 MiB." },
+                }));
+                while !line.ends_with(b"\n") {
+                    line.clear();
+                    if (&mut reader)
+                        .take(8192)
+                        .read_until(b'\n', &mut line)
+                        .await?
+                        == 0
+                    {
+                        return Ok(());
+                    }
+                }
+                continue;
+            }
+            match std::str::from_utf8(&line) {
+                Ok(text) => server.handle_raw_line(text),
+                Err(_) => server.send_wire(json!({
+                    "jsonrpc": "2.0", "id": null,
+                    "error": { "code": -32700, "message": "Parse error" },
+                })),
+            }
         }
-        server.handle_raw_line(&line_buf);
-    }
-
+    };
+    let result: Result<()> = tokio::select! {
+        result = incoming => result,
+        _ = server.out_tx.closed() => Ok(()),
+    };
     server.shutdown();
     drop(server);
-    let _ = writer_handle.await;
-    Ok(())
+    writer_handle.await??;
+    result
 }
 
 /// Runs the ACP v1 JSON-RPC 2.0 server over `stdin` and `stdout` (zero stdout log pollution).
@@ -1539,4 +1578,51 @@ pub async fn run_acp_stdio(overrides: AcpSessionOverrides) -> Result<()> {
     let stdin = BufReader::new(tokio::io::stdin());
     let stdout = tokio::io::stdout();
     run_acp_stream(stdin, stdout, overrides).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn malformed_and_oversized_frames_do_not_discard_the_next_request() {
+        let mut input = vec![b'x'; MAX_ACP_LINE_BYTES + 32];
+        input.extend_from_slice(b"\n\xff\n");
+        input.extend_from_slice(
+            br#"{"jsonrpc":"2.0","id":9,"method":"initialize","params":{"protocolVersion":1}}"#,
+        );
+        let (writer, reader) = tokio::io::duplex(8192);
+        run_acp_stream(&input[..], writer, AcpSessionOverrides::default())
+            .await
+            .unwrap();
+        let mut lines = BufReader::new(reader).lines();
+        for error in [-32600, -32700] {
+            let frame: Value =
+                serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+            assert_eq!(frame["error"]["code"], error);
+        }
+        let init: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+        assert_eq!(init["id"], 9);
+        assert_eq!(init["result"]["protocolVersion"], 1);
+        assert!(lines.next_line().await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn writer_failure_finishes_even_when_the_reader_is_still_open() {
+        let (mut client, reader) = tokio::io::duplex(128);
+        let (writer, output) = tokio::io::duplex(128);
+        drop(output);
+        client.write_all(b"{}\n").await.unwrap();
+        let service = run_acp_stream(
+            BufReader::new(reader),
+            writer,
+            AcpSessionOverrides::default(),
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), service)
+                .await
+                .unwrap()
+                .is_err()
+        );
+    }
 }
