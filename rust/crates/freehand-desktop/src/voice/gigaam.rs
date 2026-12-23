@@ -6,7 +6,12 @@ use ort::{
     value::{DynValue, Tensor},
 };
 use rustfft::{num_complex::Complex32, Fft, FftPlanner};
-use std::{f32::consts::TAU, fs, path::Path, sync::Arc};
+use std::{
+    f32::consts::TAU,
+    fs,
+    path::Path,
+    sync::{Arc, LazyLock},
+};
 
 pub const RATE: usize = 16_000;
 const HOP: usize = RATE / 100;
@@ -140,25 +145,28 @@ fn predict(decoder: &mut Recurrent, token: usize) -> Result<Tensor<f32>> {
 
 impl Recognizer {
     pub fn load(dir: &Path) -> Result<Self> {
-        let env = ort::init().with_telemetry(false).build()?;
+        // ort permits only one environment per process, even after the last session is dropped.
+        static ENV: LazyLock<ort::Result<Environment>> =
+            LazyLock::new(|| ort::init().with_telemetry(false).build());
+        let env = ENV.as_ref()?;
         let pieces: Vec<_> = fs::read_to_string(dir.join("pieces.txt"))?
             .lines()
             .map(|s| s.replace('▁', " "))
             .collect();
         ensure!(pieces.len() == BLANK, "invalid GigaAM vocabulary");
-        let mut encoder = Recurrent::load(&env, &dir.join("step.onnx"), 4, 5)?;
+        let mut encoder = Recurrent::load(env, &dir.join("step.onnx"), 4, 5)?;
         // Position and visible left context precede the floating-point layer caches.
         encoder.state.splice(..0, [number(0)?, number(0)?]);
-        let mut decoder = Recurrent::load(&env, &dir.join("decoder.onnx"), 1, 1)?;
+        let mut decoder = Recurrent::load(env, &dir.join("decoder.onnx"), 1, 1)?;
         let prediction = predict(&mut decoder, BLANK)?;
         Ok(Self {
             mel: Mel::new(),
             pcm: Vec::new(),
-            frontend: Recurrent::load(&env, &dir.join("frontend.onnx"), 1, 2)?,
+            frontend: Recurrent::load(env, &dir.join("frontend.onnx"), 1, 2)?,
             encoder,
             decoder,
             prediction,
-            joint: session(&env, &dir.join("joint.onnx"), 1)?,
+            joint: session(env, &dir.join("joint.onnx"), 1)?,
             pieces,
             text: String::new(),
         })
@@ -230,6 +238,19 @@ mod tests {
     }
 
     #[test]
+    fn retry_after_invalid_vocabulary_reaches_the_model_again() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        fs::write(dir.path().join("pieces.txt"), "incomplete")?;
+        for _ in 0..2 {
+            let error = Recognizer::load(dir.path())
+                .err()
+                .expect("invalid vocabulary");
+            assert_eq!(error.to_string(), "invalid GigaAM vocabulary");
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires local GigaAM weights and the upstream Russian example as 16 kHz mono f32le"]
     fn russian_example() -> Result<()> {
         let dir = std::env::var("GIGAAM_DIR")?;
@@ -255,6 +276,9 @@ mod tests {
         }
         let text = stream.finish()?;
         assert!(text.to_lowercase().contains("лукоморья дуб зел"));
+        drop(stream);
+        let mut next = Recognizer::load(Path::new(&dir))?;
+        assert!(next.push(&[])?.is_empty());
         Ok(())
     }
 }

@@ -91,7 +91,8 @@ async fn execute(action: Action, job: Arc<Job>, updates: Channel<Value>) -> Resu
         if job.cancel.is_cancelled() {
             return Ok(Value::Null);
         }
-        let model = gigaam::Recognizer::load(&dir).context("Could not load GigaAM")?;
+        let model = gigaam::Recognizer::load(&dir)
+            .map_err(|err| anyhow::anyhow!("Could not load GigaAM: {err:#}"))?;
         if job.cancel.is_cancelled() {
             return Ok(Value::Null);
         }
