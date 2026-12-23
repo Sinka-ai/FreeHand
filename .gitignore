@@ -17,3 +17,4 @@ node_modules/
 # Self-contained desktop CLI build output
 /desktop/runtime/
 /desktop/.pyinstaller/
+/rust/target/

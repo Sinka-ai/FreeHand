@@ -1,0 +1,25 @@
+[package]
+name = "freehand-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Core ReAct agent loop, single bash tool, self-managed transcript.json, providers, and shadow-git snapshots for Freehand."
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+chrono.workspace = true
+dirs.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+libc.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+url.workspace = true

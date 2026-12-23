@@ -1,0 +1,27 @@
+[package]
+name = "freehand-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Axum loopback HTTP + SSE server compatible with Freehand's vanilla-JS Web UI and Workbench."
+
+[dependencies]
+anyhow.workspace = true
+async-stream.workspace = true
+axum.workspace = true
+base64.workspace = true
+freehand-core = { path = "../freehand-core" }
+hex.workspace = true
+open.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+subtle.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true
+tempfile.workspace = true
