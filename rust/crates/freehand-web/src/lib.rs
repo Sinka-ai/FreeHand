@@ -961,6 +961,38 @@ mod tests {
 
         // Queue a message with a base64 PNG image while busy -> stored in queued-images/0001.png
         let b64_png = base64::engine::general_purpose::STANDARD.encode(TINY_PNG);
+        assert_eq!(ctrl.state_json()["image_max_bytes"], 4_000_000);
+        let too_many = client
+            .post(format!("{base}/api/sessions/{sid}/message"))
+            .bearer_auth(&srv.token)
+            .json(&json!({"images": vec![json!({"data": b64_png}); 8], "pictures": ["0001.png"]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(too_many.status().as_u16(), 413);
+        ctrl.inner
+            .lock()
+            .unwrap()
+            .session
+            .config
+            .extra
+            .insert("image_max_bytes".into(), json!(16));
+        assert_eq!(ctrl.state_json()["image_max_bytes"], 16);
+        let over_budget = client
+            .post(format!("{base}/api/sessions/{sid}/message"))
+            .bearer_auth(&srv.token)
+            .json(&json!({"images": [{"data": b64_png}]}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(over_budget.status().as_u16(), 413);
+        ctrl.inner
+            .lock()
+            .unwrap()
+            .session
+            .config
+            .extra
+            .remove("image_max_bytes");
         let invalid = client
             .post(format!("{base}/api/sessions/{sid}/message"))
             .bearer_auth(&srv.token)
@@ -1614,6 +1646,8 @@ for line in sys.stdin:
             .await
             .unwrap();
         assert_eq!(st_json["trust"], true);
+        assert_eq!(st_json["image_input_max"], 20_000_000);
+        assert_eq!(st_json["image_max_bytes"], 4_000_000);
         assert_eq!(st_json["model"], "gpt-6.3-astra");
         assert_eq!(st_json["reasoning_effort"], "max");
         assert_eq!(st_json["sessions"].as_array().unwrap().len(), 1);

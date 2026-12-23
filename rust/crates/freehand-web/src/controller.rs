@@ -1095,7 +1095,7 @@ pub fn build_controller_state(inner: &ControllerInner) -> Value {
         "elsewhere": false,
         "pinned": s.record.pinned,
         "archived": s.record.archived,
-        "image_max_bytes": 4_000_000,
+        "image_max_bytes": image_budget(s.config.extra.get("image_max_bytes")),
         "model": s.config.model,
         "reasoning_effort": s.config.reasoning_effort,
         "efforts": md.efforts,
@@ -1161,6 +1161,15 @@ pub fn describe_service_and_account(
 // =========================================================================
 // Session Images (`<session>/images/0001.png` & `.state/queue/images/0001.png`)
 // =========================================================================
+
+pub(crate) const MAX_IMAGE_BYTES: usize = 4_000_000;
+
+pub(crate) fn image_budget(setting: Option<&Value>) -> usize {
+    setting
+        .and_then(Value::as_u64)
+        .filter(|n| *n > 0)
+        .map_or(MAX_IMAGE_BYTES, |n| n.min(MAX_IMAGE_BYTES as u64) as usize)
+}
 
 pub fn detect_image_ext_and_mime(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {

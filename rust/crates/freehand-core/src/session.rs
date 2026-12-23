@@ -256,6 +256,7 @@ impl SessionHandle {
             "model_defaults",
             "model_options",
             "service_tier",
+            "image_max_bytes",
             "request_extra",
         ] {
             if let Some(v) = eff_conn.get(k) {

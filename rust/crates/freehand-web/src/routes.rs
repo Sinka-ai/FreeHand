@@ -1,7 +1,8 @@
 use crate::assets::{lookup_static_asset, render_index_html};
 use crate::controller::{
-    build_rich_history, decode_base64_image_payload, describe_service_and_account,
+    build_rich_history, decode_base64_image_payload, describe_service_and_account, image_budget,
     paginate_session_history, picture_mime_from_filename, ControllerHub, SessionController,
+    MAX_IMAGE_BYTES,
 };
 use crate::html_preview::{is_html_file, HtmlPreviewHub};
 use crate::security::{
@@ -58,8 +59,8 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
 
-const MAX_ATTACHED_IMAGES: usize = 10;
-const MAX_IMAGE_BYTES: usize = 4_000_000;
+const MAX_ATTACHED_IMAGES: usize = 8;
+const MAX_IMAGE_INPUT_BYTES: usize = 20_000_000;
 
 pub struct AppState {
     pub security: SecurityGate,
@@ -464,8 +465,8 @@ async fn handle_state(
         },
         "home": freehand_home().to_string_lossy(),
         "sessions": current_sessions,
-        "image_input_max": MAX_ATTACHED_IMAGES,
-        "image_max_bytes": MAX_IMAGE_BYTES,
+        "image_input_max": MAX_IMAGE_INPUT_BYTES,
+        "image_max_bytes": image_budget(eff_conn.get("image_max_bytes")),
         "model": model,
         "reasoning_effort": effort,
         "models_scope": models_scope,
@@ -2778,8 +2779,26 @@ async fn handle_session_message(
     let mut image_data_urls = Vec::new();
     let mut new_images_to_persist = Vec::new();
 
-    if let Some(arr) = body.get("images").and_then(|i| i.as_array()) {
-        for img in arr.iter().take(MAX_ATTACHED_IMAGES) {
+    let uploads = body.get("images").and_then(Value::as_array);
+    let pictures = body.get("pictures").and_then(Value::as_array);
+    if uploads.map_or(0, Vec::len) + pictures.map_or(0, Vec::len) > MAX_ATTACHED_IMAGES {
+        return api_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_many_images",
+            format!("At most {MAX_ATTACHED_IMAGES} images per message."),
+        );
+    }
+    let budget = image_budget(
+        ctrl.inner
+            .lock()
+            .unwrap()
+            .session
+            .config
+            .extra
+            .get("image_max_bytes"),
+    );
+    if let Some(arr) = uploads {
+        for img in arr {
             let Some(raw_b64) = img.get("data").and_then(|d| d.as_str()) else {
                 return api_error(
                     StatusCode::BAD_REQUEST,
@@ -2797,11 +2816,11 @@ async fn handle_session_message(
                     )
                 }
             };
-            if bytes.len() > MAX_IMAGE_BYTES {
+            if bytes.len() > budget {
                 return api_error(
                     StatusCode::PAYLOAD_TOO_LARGE,
                     "image_too_large",
-                    "Image is larger than 4 MB.",
+                    format!("Image exceeds the limit of {budget} bytes."),
                 );
             }
             let orig_name = img
@@ -2815,14 +2834,11 @@ async fn handle_session_message(
     }
 
     // Re-attach previously stored session pictures (e.g. after rewind + resubmit)
-    if let Some(pics_arr) = body.get("pictures").and_then(|p| p.as_array()) {
+    if let Some(pics_arr) = pictures {
         let sess_dir = ctrl.inner.lock().unwrap().session.dir.clone();
         for pic_val in pics_arr {
-            if image_data_urls.len() >= MAX_ATTACHED_IMAGES {
-                break;
-            }
             let Some(pic_name) = pic_val.as_str() else {
-                continue;
+                return api_error(StatusCode::BAD_REQUEST, "bad_image", "Missing image name.");
             };
             let Some((bytes, mime)) = read_stored_picture(&sess_dir, pic_name, false) else {
                 return api_error(
@@ -2831,6 +2847,13 @@ async fn handle_session_message(
                     "An image of that message is no longer there.",
                 );
             };
+            if bytes.len() > budget {
+                return api_error(
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "image_too_large",
+                    format!("Image exceeds the limit of {budget} bytes."),
+                );
+            }
             let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
             image_data_urls.push(format!("data:{mime};base64,{b64}"));
             new_images_to_persist.push((pic_name.to_string(), bytes));
