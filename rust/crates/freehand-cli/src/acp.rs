@@ -125,7 +125,13 @@ impl AcpServer {
         let _ = self.out_tx.send(msg);
     }
 
-    fn finish_request(&self, id_val: Value, id_key: Option<&str>, payload_key: &str, payload: Value) {
+    fn finish_request(
+        &self,
+        id_val: Value,
+        id_key: Option<&str>,
+        payload_key: &str,
+        payload: Value,
+    ) {
         if let Some(k) = id_key {
             if let Ok(mut g) = self.inner.lock() {
                 g.pending_ids.remove(k);
@@ -198,11 +204,8 @@ impl AcpServer {
         let method_opt = obj.get("method").and_then(|v| v.as_str());
         let has_id = obj.contains_key("id");
         let id_val = obj.get("id").cloned().unwrap_or(Value::Null);
-        let id_type_ok = !has_id
-            || id_val.is_null()
-            || id_val.is_string()
-            || id_val.is_i64()
-            || id_val.is_u64();
+        let id_type_ok =
+            !has_id || id_val.is_null() || id_val.is_string() || id_val.is_i64() || id_val.is_u64();
 
         if !valid_version || method_opt.is_none() || !id_type_ok {
             self.send_wire(json!({
@@ -311,13 +314,7 @@ impl AcpServer {
             }
             let pv = params
                 .get("protocolVersion")
-                .and_then(|v| {
-                    if v.is_boolean() {
-                        None
-                    } else {
-                        v.as_i64()
-                    }
-                })
+                .and_then(|v| if v.is_boolean() { None } else { v.as_i64() })
                 .ok_or_else(|| {
                     RpcError::invalid_params("protocolVersion must be a positive integer.")
                 })?;
@@ -386,9 +383,7 @@ impl AcpServer {
                     .and_then(|v| v.as_str())
                     .map(|s| s.trim())
                     .filter(|s| !s.is_empty() && !s.contains('\0'))
-                    .ok_or_else(|| {
-                        RpcError::invalid_params("modelId must be a nonempty string.")
-                    })?
+                    .ok_or_else(|| RpcError::invalid_params("modelId must be a nonempty string."))?
                     .to_string();
 
                 let entry_arc = self.get_session(&sid)?;
@@ -427,9 +422,7 @@ impl AcpServer {
                     .and_then(|v| v.as_str())
                     .map(|s| s.trim())
                     .filter(|s| !s.is_empty() && !s.contains('\0'))
-                    .ok_or_else(|| {
-                        RpcError::invalid_params("modeId must be a nonempty string.")
-                    })?
+                    .ok_or_else(|| RpcError::invalid_params("modeId must be a nonempty string."))?
                     .to_string();
 
                 let entry_arc = self.get_session(&sid)?;
@@ -614,7 +607,11 @@ impl AcpServer {
                 active_cancel: None,
                 cancelled_by_client: false,
             }));
-            self.inner.lock().unwrap().sessions.insert(sid.clone(), entry);
+            self.inner
+                .lock()
+                .unwrap()
+                .sessions
+                .insert(sid.clone(), entry);
             Ok(json!({ "sessionId": sid }))
         }
     }
@@ -1045,8 +1042,7 @@ fn is_valid_session_id(sid: &str) -> bool {
     if !first.is_ascii_alphanumeric() {
         return false;
     }
-    sid.len() <= 128
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    sid.len() <= 128 && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
 fn is_valid_mcp_name(name: &str) -> bool {
@@ -1057,8 +1053,7 @@ fn is_valid_mcp_name(name: &str) -> bool {
     if !first.is_ascii_alphanumeric() {
         return false;
     }
-    name.len() <= 128
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+    name.len() <= 128 && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
 }
 
 fn is_valid_http_header_name(name: &str) -> bool {
@@ -1193,16 +1188,13 @@ pub fn parse_acp_mcp_servers(
             ));
         }
 
-        let kind = obj
-            .get("type")
-            .and_then(|v| v.as_str())
-            .unwrap_or_else(|| {
-                if obj.contains_key("url") {
-                    "http"
-                } else {
-                    "stdio"
-                }
-            });
+        let kind = obj.get("type").and_then(|v| v.as_str()).unwrap_or_else(|| {
+            if obj.contains_key("url") {
+                "http"
+            } else {
+                "stdio"
+            }
+        });
 
         match kind {
             "http" | "sse" => {
@@ -1343,7 +1335,9 @@ fn write_session_acp_mcp_binding(
 
     if is_load {
         if let Ok(mut tm) = TranscriptManager::load_or_init(&session.dir) {
-            if !tm.items.is_empty() && (!current_names.is_empty() || session.record.extra.contains_key("acp_mcp_names")) {
+            if !tm.items.is_empty()
+                && (!current_names.is_empty() || session.record.extra.contains_key("acp_mcp_names"))
+            {
                 let body = if current_names.is_empty() {
                     "No MCP servers.".to_string()
                 } else {
@@ -1448,7 +1442,9 @@ pub fn extract_prompt_content(
 
                 if mime.starts_with("image/") {
                     if let Some(actual_mime) = detect_image_mime(&decoded) {
-                        if actual_mime != mime && !(mime == "image/jpg" && actual_mime == "image/jpeg") {
+                        if actual_mime != mime
+                            && !(mime == "image/jpg" && actual_mime == "image/jpeg")
+                        {
                             return Err(RpcError::invalid_params(
                                 "Unsupported image format or mismatched MIME type.",
                             ));

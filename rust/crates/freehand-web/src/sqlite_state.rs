@@ -11,14 +11,7 @@ const MAX_VALUE_BYTES: usize = 48_000_000;
 const MAX_TOTAL_BYTES: i64 = 96_000_000;
 
 const ALLOWED_TOP_KEYS: &[&str] = &[
-    "folded",
-    "next",
-    "theme",
-    "sidebar",
-    "drawer",
-    "codeWrap",
-    "wide",
-    "noside",
+    "folded", "next", "theme", "sidebar", "drawer", "codeWrap", "wide", "noside",
 ];
 
 fn is_allowed_ui_key(key: &str) -> bool {
@@ -169,11 +162,9 @@ impl WorkbenchStateStore {
             match patch {
                 Value::Object(submap) => {
                     let existing_raw: Option<String> = tx
-                        .query_row(
-                            "SELECT value FROM ui WHERE key = ?1",
-                            params![key],
-                            |r| r.get(0),
-                        )
+                        .query_row("SELECT value FROM ui WHERE key = ?1", params![key], |r| {
+                            r.get(0)
+                        })
                         .optional()?;
                     let mut merged: Map<String, Value> = existing_raw
                         .as_deref()

@@ -1,10 +1,10 @@
 use crate::auth::{AuthStore, ResolvedCredential};
 use crate::config::SessionConfig;
 use crate::providers::{
+    build_anthropic_payload, build_openai_chat_payload, build_openai_responses_payload,
     classify_http_error, merge_anthropic_messages, parse_anthropic_sse_response,
-    parse_openai_chat_sse_response, parse_openai_responses_sse_response,
-    build_openai_responses_payload, build_openai_chat_payload, build_anthropic_payload,
-    ProviderError, ProviderTurnOutput, StreamDelta,
+    parse_openai_chat_sse_response, parse_openai_responses_sse_response, ProviderError,
+    ProviderTurnOutput, StreamDelta,
 };
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
@@ -443,11 +443,7 @@ pub fn sign_aws_sigv4_headers(
         .iter()
         .map(|(k, v)| format!("{k}:{v}\n"))
         .collect::<String>();
-    let signed_headers_list = canon_headers
-        .keys()
-        .cloned()
-        .collect::<Vec<_>>()
-        .join(";");
+    let signed_headers_list = canon_headers.keys().cloned().collect::<Vec<_>>().join(";");
 
     let canonical_request = format!(
         "{}\n{}\n{}\n{}\n{}\n{}",
@@ -460,9 +456,8 @@ pub fn sign_aws_sigv4_headers(
     );
     let canonical_request_hash = sha256_hex(canonical_request.as_bytes());
     let credential_scope = format!("{date_stamp}/{region}/{service}/aws4_request");
-    let string_to_sign = format!(
-        "AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_request_hash}"
-    );
+    let string_to_sign =
+        format!("AWS4-HMAC-SHA256\n{amz_date}\n{credential_scope}\n{canonical_request_hash}");
 
     let k_secret = format!("AWS4{}", creds.secret_access_key);
     let k_date = hmac_sha256(k_secret.as_bytes(), date_stamp.as_bytes());

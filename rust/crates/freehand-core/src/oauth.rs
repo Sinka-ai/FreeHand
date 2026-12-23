@@ -140,9 +140,7 @@ pub fn validate_id_token_claims(
     if !expected_client_id.is_empty() && expected_client_id != DYNAMIC_CLIENT_ID {
         let aud_matches = match claims.get("aud") {
             Some(Value::String(s)) => s == expected_client_id,
-            Some(Value::Array(arr)) => arr
-                .iter()
-                .any(|v| v.as_str() == Some(expected_client_id)),
+            Some(Value::Array(arr)) => arr.iter().any(|v| v.as_str() == Some(expected_client_id)),
             None => true,
             _ => false,
         };
@@ -216,18 +214,17 @@ fn extract_oauth_error_code(body: &str) -> Option<String> {
 /// Optional RFC 7591 dynamic client registration helper against an OIDC issuer's `registration_endpoint`.
 /// OpenAI's SIWC flow registers inline during `/api/accounts/authorize` with `client_id=dynamic_agent_client`,
 /// returning `DYNAMIC_CLIENT_ID` when no separate RFC 7591 endpoint is advertised.
-pub async fn register_client(
-    issuer: &str,
-    redirect_uri: &str,
-    host_id: &str,
-) -> Result<String> {
+pub async fn register_client(issuer: &str, redirect_uri: &str, host_id: &str) -> Result<String> {
     if let Ok(explicit) = std::env::var("FREEHAND_OAUTH_CLIENT_ID") {
         if !explicit.trim().is_empty() {
             return Ok(explicit.trim().to_string());
         }
     }
     let client = oauth_http_client()?;
-    let discovery_url = format!("{}/.well-known/openid-configuration", issuer.trim_end_matches('/'));
+    let discovery_url = format!(
+        "{}/.well-known/openid-configuration",
+        issuer.trim_end_matches('/')
+    );
     if let Ok(resp) = client
         .get(&discovery_url)
         .header("Accept", "application/json")
@@ -630,7 +627,8 @@ async fn run_oauth_callback_and_exchange(
         validate_id_token_claims(idt, issuer, &issued_client_id, Some(expected_nonce))?
     } else {
         // Fallback: decode JWT claims from access_token if id_token was omitted by a custom OAuth provider
-        decode_jwt_claims(&access_token).context("token response did not contain a valid ID token")?
+        decode_jwt_claims(&access_token)
+            .context("token response did not contain a valid ID token")?
     };
 
     let subject = claims
@@ -847,10 +845,7 @@ pub async fn refresh_chatgpt_oauth_account(acc: &OAuthAccount) -> Result<String>
         if let Some(code) = extract_oauth_error_code(&text) {
             if TERMINAL_REFRESH_ERRORS.contains(&code.as_str()) {
                 let mut store = AuthStore::load();
-                let key = store
-                    .active
-                    .clone()
-                    .unwrap_or_else(|| acc.subject.clone());
+                let key = store.active.clone().unwrap_or_else(|| acc.subject.clone());
                 if let Some(target) = store.accounts.get_mut(&key) {
                     target.access_token.clear();
                     target.refresh_token = None;
@@ -876,10 +871,7 @@ pub async fn refresh_chatgpt_oauth_account(acc: &OAuthAccount) -> Result<String>
         .to_string();
 
     let mut store = AuthStore::load();
-    let key = store
-        .active
-        .clone()
-        .unwrap_or_else(|| acc.subject.clone());
+    let key = store.active.clone().unwrap_or_else(|| acc.subject.clone());
     if let Some(target) = store.accounts.get_mut(&key) {
         target.access_token = new_access.clone();
         if let Some(rt) = body

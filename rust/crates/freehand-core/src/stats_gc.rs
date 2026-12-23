@@ -80,7 +80,8 @@ impl AccumTotals {
         self.written += written;
         self.output += out;
 
-        let resolved_cost = explicit_cost.or_else(|| estimate_tokens_cost(model, inp, cached, written, out));
+        let resolved_cost =
+            explicit_cost.or_else(|| estimate_tokens_cost(model, inp, cached, written, out));
         match resolved_cost {
             Some(c) => self.cost += c,
             None => self.unpriced += inp,
@@ -270,10 +271,16 @@ fn collect_codex_sessions(
                 .get("output_tokens")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0);
-            by_key
-                .entry(("Codex".into(), model_str))
-                .or_default()
-                .add(&sid, model.as_deref(), calls, inp, cached, written, out, None);
+            by_key.entry(("Codex".into(), model_str)).or_default().add(
+                &sid,
+                model.as_deref(),
+                calls,
+                inp,
+                cached,
+                written,
+                out,
+                None,
+            );
         }
     }
 }
@@ -333,8 +340,7 @@ fn collect_claude_code_sessions(
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                if (!msg_id.is_empty() || !req_id.is_empty())
-                    && !seen_msgs.insert((msg_id, req_id))
+                if (!msg_id.is_empty() || !req_id.is_empty()) && !seen_msgs.insert((msg_id, req_id))
                 {
                     continue;
                 }
@@ -765,11 +771,7 @@ pub fn run_garbage_collection(days: u32, dry_run: bool) -> GcReport {
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
                         .unwrap_or_default();
-                    record_removal(
-                        "outputs",
-                        format!("sessions/{name}/log/outputs"),
-                        out_dir,
-                    );
+                    record_removal("outputs", format!("sessions/{name}/log/outputs"), out_dir);
                 }
             }
         }

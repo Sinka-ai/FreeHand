@@ -96,12 +96,12 @@ impl CallTrace {
                     if let Some(req_n) = rec.get("n").and_then(|v| v.as_u64()) {
                         n = req_n as usize;
                     }
-                    let keep = rec
-                        .get("keep")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as usize;
-                    let mut next_list: Vec<String> =
-                        last_hashes.iter().take(keep.min(last_hashes.len())).cloned().collect();
+                    let keep = rec.get("keep").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let mut next_list: Vec<String> = last_hashes
+                        .iter()
+                        .take(keep.min(last_hashes.len()))
+                        .cloned()
+                        .collect();
                     if let Some(add_arr) = rec.get("add").and_then(|v| v.as_array()) {
                         for item_h in add_arr {
                             if let Some(hs) = item_h.as_str() {
@@ -185,7 +185,10 @@ impl CallTrace {
         }
 
         let mut frame_obj = body_obj.clone();
-        frame_obj.insert(items_key.to_string(), Value::String(FRAME_ITEMS_HOLE.into()));
+        frame_obj.insert(
+            items_key.to_string(),
+            Value::String(FRAME_ITEMS_HOLE.into()),
+        );
         let frame_val = Value::Object(frame_obj);
         let frame_hash = self.put_blob(&frame_val)?;
 
@@ -370,10 +373,7 @@ impl TraceReader {
                         else {
                             continue;
                         };
-                        let keep = rec
-                            .get("keep")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0) as usize;
+                        let keep = rec.get("keep").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
                         let mut cur: Vec<String> =
                             last.iter().take(keep.min(last.len())).cloned().collect();
                         if let Some(add) = rec.get("add").and_then(|a| a.as_array()) {
@@ -388,8 +388,7 @@ impl TraceReader {
                         requests.insert(n, rec);
                     }
                     "response" => {
-                        if let Some(n) = rec.get("n").and_then(|v| v.as_u64()).map(|v| v as usize)
-                        {
+                        if let Some(n) = rec.get("n").and_then(|v| v.as_u64()).map(|v| v as usize) {
                             responses.entry(n).or_default().push(rec);
                         }
                     }

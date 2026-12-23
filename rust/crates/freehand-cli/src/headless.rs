@@ -72,9 +72,7 @@ pub async fn run_headless(
                     AgentEvent::ReasoningDelta(delta) => {
                         Some(json!({ "type": "reasoning", "delta": delta }))
                     }
-                    AgentEvent::TextDelta(delta) => {
-                        Some(json!({ "type": "text", "delta": delta }))
-                    }
+                    AgentEvent::TextDelta(delta) => Some(json!({ "type": "text", "delta": delta })),
                     AgentEvent::ToolStart {
                         call_id,
                         name,
@@ -187,9 +185,7 @@ pub async fn run_headless(
                         reason,
                         ..
                     } => {
-                        eprintln!(
-                            "\x1b[33m[retry #{attempt} in {wait_s:.1}s] {reason}\x1b[0m"
-                        );
+                        eprintln!("\x1b[33m[retry #{attempt} in {wait_s:.1}s] {reason}\x1b[0m");
                     }
                     _ => {}
                 }

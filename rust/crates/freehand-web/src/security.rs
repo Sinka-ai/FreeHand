@@ -191,7 +191,10 @@ pub fn random_urlsafe_token(n_bytes: usize) -> String {
 
 pub fn apply_security_headers(headers: &mut HeaderMap, is_static: bool) {
     headers.insert("Cache-Control", HeaderValue::from_static("no-store"));
-    headers.insert("X-Content-Type-Options", HeaderValue::from_static("nosniff"));
+    headers.insert(
+        "X-Content-Type-Options",
+        HeaderValue::from_static("nosniff"),
+    );
     headers.insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
     if is_static {
         headers.insert(

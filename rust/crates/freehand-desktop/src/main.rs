@@ -14,12 +14,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::http::{header::CONTENT_TYPE, Response as HttpResponse, StatusCode};
 use tauri::menu::{Menu, MenuItem, PredefinedMenuItem, Submenu};
+#[cfg(not(target_os = "macos"))]
+use tauri::UserAttentionType;
 use tauri::{
     AppHandle, Emitter, EventTarget, LogicalPosition, LogicalSize, Manager, State, WebviewUrl,
     WebviewWindow, WebviewWindowBuilder, WindowEvent,
 };
-#[cfg(not(target_os = "macos"))]
-use tauri::UserAttentionType;
 use tokio::sync::broadcast;
 
 const NOTICE_HTML_RAW: &str = include_str!("../../../../desktop/notice.html");
@@ -35,15 +35,7 @@ const INLINE_FILE_MAX_BYTES: u64 = 16_000_000;
 const THUMBNAIL_MAX_BYTES: u64 = 64_000_000;
 
 const ALLOWED_SHORTCUT_KEYS: &[&str] = &[
-    "new",
-    "switcher",
-    "settings",
-    "sidebar",
-    "files",
-    "git",
-    "terminal",
-    "tasks",
-    "health",
+    "new", "switcher", "settings", "sidebar", "files", "git", "terminal", "tasks", "health",
     "panel",
 ];
 
@@ -443,10 +435,7 @@ impl DesktopBridge for TauriDesktopBridge {
 
     fn last_folder(&self) -> Option<String> {
         let g = self.persisted.lock().unwrap();
-        g.folder
-            .as_ref()
-            .filter(|p| Path::new(p).is_dir())
-            .cloned()
+        g.folder.as_ref().filter(|p| Path::new(p).is_dir()).cloned()
     }
 
     fn remember_folder(&self, folder: Option<String>) {
@@ -1106,11 +1095,11 @@ fn build_notice_preload_init_script() -> String {
 }
 
 fn notice_top_right_position(app: &AppHandle) -> LogicalPosition<f64> {
-    let monitor = app
-        .primary_monitor()
-        .ok()
-        .flatten()
-        .or_else(|| app.available_monitors().ok().and_then(|mut m| m.drain(..).next()));
+    let monitor = app.primary_monitor().ok().flatten().or_else(|| {
+        app.available_monitors()
+            .ok()
+            .and_then(|mut m| m.drain(..).next())
+    });
 
     if let Some(mon) = monitor {
         let scale = mon.scale_factor().max(1.0);
@@ -1506,10 +1495,7 @@ fn menu_accel(shortcuts: &BTreeMap<String, String>, key: &str, fallback: &str) -
         .replace("Mod", "CmdOrCtrl")
 }
 
-fn rebuild_native_menu(
-    app: &AppHandle,
-    shortcuts: &BTreeMap<String, String>,
-) -> tauri::Result<()> {
+fn rebuild_native_menu(app: &AppHandle, shortcuts: &BTreeMap<String, String>) -> tauri::Result<()> {
     let settings_accel = menu_accel(shortcuts, "settings", "Mod+,");
     let new_accel = menu_accel(shortcuts, "new", "Mod+N");
     let switcher_accel = menu_accel(shortcuts, "switcher", "Mod+K");
@@ -1600,13 +1586,7 @@ fn rebuild_native_menu(
             )?,
             &PredefinedMenuItem::separator(app)?,
             &MenuItem::with_id(app, "sidebar", "Toggle Sidebar", true, Some(&sidebar_accel))?,
-            &MenuItem::with_id(
-                app,
-                "panel",
-                "Toggle Side Panel",
-                true,
-                Some(&panel_accel),
-            )?,
+            &MenuItem::with_id(app, "panel", "Toggle Side Panel", true, Some(&panel_accel))?,
             &PredefinedMenuItem::separator(app)?,
             &MenuItem::with_id(app, "reload_page", "Reload", true, Some("CmdOrCtrl+R"))?,
             &PredefinedMenuItem::fullscreen(app, None)?,
@@ -2003,7 +1983,10 @@ startxref\n271\n%%EOF\n";
         let decoded: DesktopPersistedState = serde_json::from_str(&encoded).unwrap();
         assert_eq!(decoded.folder.as_deref(), Some("/tmp/project"));
         assert_eq!(decoded.bounds.unwrap().width, 1440.0);
-        assert_eq!(decoded.shortcuts.get("new").map(String::as_str), Some("Mod+N"));
+        assert_eq!(
+            decoded.shortcuts.get("new").map(String::as_str),
+            Some("Mod+N")
+        );
 
         // Notice protocol responses
         let req_html = tauri::http::Request::builder()
@@ -2020,7 +2003,10 @@ startxref\n271\n%%EOF\n";
             .uri("freehand-notice://localhost/notice-sound.js")
             .body(Vec::new())
             .unwrap();
-        assert_eq!(handle_notice_protocol_request(req_js).status(), StatusCode::OK);
+        assert_eq!(
+            handle_notice_protocol_request(req_js).status(),
+            StatusCode::OK
+        );
 
         let req_icon = tauri::http::Request::builder()
             .uri("freehand-notice://localhost/build/icon.png")

@@ -51,11 +51,15 @@ pub fn should_use_ws_responses(
     }
     match cfg.extra.get("mid_turn_steering") {
         Some(Value::Bool(false)) => return false,
-        Some(Value::String(s)) if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") => {
+        Some(Value::String(s))
+            if s.eq_ignore_ascii_case("off") || s.eq_ignore_ascii_case("false") =>
+        {
             return false;
         }
         Some(Value::Bool(true)) => return true,
-        Some(Value::String(s)) if s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") => {
+        Some(Value::String(s))
+            if s.eq_ignore_ascii_case("on") || s.eq_ignore_ascii_case("true") =>
+        {
             return true;
         }
         _ => {}
@@ -182,7 +186,9 @@ pub async fn try_openai_responses_ws(
                 });
             }
             return WsConnectAttempt::FallbackToHttp {
-                message: format!("WebSocket mode refused (HTTP {code}); falling back to HTTPS SSE."),
+                message: format!(
+                    "WebSocket mode refused (HTTP {code}); falling back to HTTPS SSE."
+                ),
                 detail: body_str,
             };
         }
@@ -195,7 +201,8 @@ pub async fn try_openai_responses_ws(
         Ok(Ok(pair)) => pair,
     };
 
-    let mut create_payload = build_openai_responses_payload(cfg, cred, system_prompt, wire_items, tool_spec);
+    let mut create_payload =
+        build_openai_responses_payload(cfg, cred, system_prompt, wire_items, tool_spec);
     if let Some(obj) = create_payload.as_object_mut() {
         obj.remove("stream");
         obj.remove("background");

@@ -437,12 +437,8 @@ pub async fn call_provider_with_options(
         match res {
             Ok(out) => {
                 if let (Some(ref mut tr), Some(n)) = (&mut trace, req_trace_n) {
-                    let _ = tr.record_response_ok(
-                        n,
-                        latency_s,
-                        &out.new_transcript_items,
-                        &out.usage,
-                    );
+                    let _ =
+                        tr.record_response_ok(n, latency_s, &out.new_transcript_items, &out.usage);
                 }
                 return Ok(out);
             }
@@ -672,10 +668,10 @@ pub(crate) async fn parse_openai_responses_sse_response(
                     }
                 }
                 "response.output_item.done" => {
-                    let idx = ev
-                        .get("output_index")
-                        .and_then(|i| i.as_u64())
-                        .unwrap_or(items_by_idx.len() as u64) as usize;
+                    let idx =
+                        ev.get("output_index")
+                            .and_then(|i| i.as_u64())
+                            .unwrap_or(items_by_idx.len() as u64) as usize;
                     if let Some(item) = ev.get("item") {
                         items_by_idx.insert(idx, item.clone());
                     }
@@ -885,8 +881,10 @@ pub(crate) async fn parse_openai_chat_sse_response(
             }
             if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                 for (pos, tc) in tcs.iter().enumerate() {
-                    let idx =
-                        tc.get("index").and_then(|i| i.as_u64()).unwrap_or(pos as u64) as usize;
+                    let idx = tc
+                        .get("index")
+                        .and_then(|i| i.as_u64())
+                        .unwrap_or(pos as u64) as usize;
                     let entry = calls_by_idx.entry(idx).or_default();
                     if let Some(id) = tc.get("id").and_then(|v| v.as_str()) {
                         if !id.is_empty() {

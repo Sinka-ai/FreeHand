@@ -97,7 +97,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Session GET routes
         .route("/api/sessions/{sid}", get(handle_get_session))
         .route("/api/sessions/{sid}/events", get(handle_session_events))
-        .route("/api/sessions/{sid}/images/{name}", get(handle_session_image))
+        .route(
+            "/api/sessions/{sid}/images/{name}",
+            get(handle_session_image),
+        )
         .route(
             "/api/sessions/{sid}/queued-images/{name}",
             get(handle_session_queued_image),
@@ -348,7 +351,9 @@ async fn handle_state(
     let mut by_project: BTreeMap<String, (Vec<Value>, usize)> = BTreeMap::new();
 
     for p in user_cfg.projects.keys() {
-        by_project.entry(p.clone()).or_insert_with(|| (Vec::new(), 0));
+        by_project
+            .entry(p.clone())
+            .or_insert_with(|| (Vec::new(), 0));
     }
 
     for s in &all_sessions {
@@ -390,11 +395,7 @@ async fn handle_state(
             .file_name()
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| path_str.clone());
-        if active_proj_path
-            .as_ref()
-            .map(|ap| ap == p)
-            .unwrap_or(false)
-        {
+        if active_proj_path.as_ref().map(|ap| ap == p).unwrap_or(false) {
             current_sessions = rows.clone();
         }
         project_groups.push(json!({
@@ -977,11 +978,7 @@ async fn handle_mcp_tools(
                 .collect();
             json_ok(json!({ "tools": formatted }))
         }
-        Err(e) => api_error(
-            StatusCode::BAD_GATEWAY,
-            "mcp_error",
-            format!("{name}: {e}"),
-        ),
+        Err(e) => api_error(StatusCode::BAD_GATEWAY, "mcp_error", format!("{name}: {e}")),
     }
 }
 
@@ -1055,11 +1052,10 @@ async fn handle_session_image(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let req_path = format!("/api/sessions/{sid}/images/{name}");
-    if let Err(resp) = st.security.verify_get_api(
-        &headers,
-        &req_path,
-        q.get("ticket").map(|s| s.as_str()),
-    ) {
+    if let Err(resp) =
+        st.security
+            .verify_get_api(&headers, &req_path, q.get("ticket").map(|s| s.as_str()))
+    {
         return resp;
     }
     serve_stored_session_picture(&st, &sid, &name, false)
@@ -1072,22 +1068,16 @@ async fn handle_session_queued_image(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let req_path = format!("/api/sessions/{sid}/queued-images/{name}");
-    if let Err(resp) = st.security.verify_get_api(
-        &headers,
-        &req_path,
-        q.get("ticket").map(|s| s.as_str()),
-    ) {
+    if let Err(resp) =
+        st.security
+            .verify_get_api(&headers, &req_path, q.get("ticket").map(|s| s.as_str()))
+    {
         return resp;
     }
     serve_stored_session_picture(&st, &sid, &name, true)
 }
 
-fn serve_stored_session_picture(
-    st: &AppState,
-    sid: &str,
-    name: &str,
-    queued: bool,
-) -> Response {
+fn serve_stored_session_picture(st: &AppState, sid: &str, name: &str, queued: bool) -> Response {
     if !is_valid_picture_filename(name) {
         return api_error(StatusCode::NOT_FOUND, "not_found", "No such image.");
     }
@@ -1129,11 +1119,10 @@ async fn handle_session_events(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let req_path = format!("/api/sessions/{sid}/events");
-    if let Err(resp) = st.security.verify_get_api(
-        &headers,
-        &req_path,
-        q.get("ticket").map(|s| s.as_str()),
-    ) {
+    if let Err(resp) =
+        st.security
+            .verify_get_api(&headers, &req_path, q.get("ticket").map(|s| s.as_str()))
+    {
         return resp;
     }
     let Ok(ctrl) = st.hub.get_or_load(&sid) else {
@@ -1468,8 +1457,16 @@ async fn handle_session_export(
         .record
         .title
         .chars()
-        .filter(|c| !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') && (*c as u32) >= 32)
-        .map(|c| if c.is_whitespace() || c == '.' { '-' } else { c })
+        .filter(|c| {
+            !matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') && (*c as u32) >= 32
+        })
+        .map(|c| {
+            if c.is_whitespace() || c == '.' {
+                '-'
+            } else {
+                c
+            }
+        })
         .take(80)
         .collect::<String>()
         .trim_matches(|c| c == '-' || c == '_')
@@ -1493,17 +1490,18 @@ async fn handle_session_export(
         format!("freehand-{clean_title}.{ext}")
     };
     let wide_encoded = urlencoding::encode(&wide_name);
-    let disposition = format!(
-        "attachment; filename=\"freehand-{plain}.{ext}\"; filename*=UTF-8''{wide_encoded}"
-    );
+    let disposition =
+        format!("attachment; filename=\"freehand-{plain}.{ext}\"; filename*=UTF-8''{wide_encoded}");
 
     let mut resp = (StatusCode::OK, [("Content-Type", content_type)], body).into_response();
     apply_security_headers(resp.headers_mut(), false);
     if let Ok(hv) = HeaderValue::from_str(&disposition) {
         resp.headers_mut().insert("Content-Disposition", hv);
     }
-    resp.headers_mut()
-        .insert("Content-Security-Policy", HeaderValue::from_static("sandbox"));
+    resp.headers_mut().insert(
+        "Content-Security-Policy",
+        HeaderValue::from_static("sandbox"),
+    );
     resp
 }
 
@@ -1556,7 +1554,10 @@ async fn handle_file_preview(
     let mut info = linked_file_info(&resolved);
     info["size"] = json!(size);
 
-    if matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg") {
+    if matches!(
+        ext.as_str(),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg"
+    ) {
         info["kind"] = json!("image");
         return json_ok(info);
     }
@@ -1586,8 +1587,7 @@ async fn handle_file_preview(
     }
     if matches!(ext.as_str(), "csv" | "tsv") && size <= 2_000_000 {
         if let Ok(text) = fs::read_to_string(&resolved) {
-            let (rows, cut) =
-                parse_csv_rows(&text, if ext == "tsv" { b'\t' } else { b',' }, 500);
+            let (rows, cut) = parse_csv_rows(&text, if ext == "tsv" { b'\t' } else { b',' }, 500);
             info["kind"] = json!("csv");
             info["rows"] = json!(rows);
             info["cut"] = json!(cut);
@@ -1611,11 +1611,10 @@ async fn handle_raw_file(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let req_path = format!("/api/sessions/{sid}/file");
-    if let Err(resp) = st.security.verify_get_api(
-        &headers,
-        &req_path,
-        q.get("ticket").map(|s| s.as_str()),
-    ) {
+    if let Err(resp) =
+        st.security
+            .verify_get_api(&headers, &req_path, q.get("ticket").map(|s| s.as_str()))
+    {
         return resp;
     }
     let Ok(ctrl) = st.hub.get_or_load(&sid) else {
@@ -1656,11 +1655,10 @@ async fn handle_pdf_file(
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
     let req_path = format!("/api/sessions/{sid}/pdf");
-    if let Err(resp) = st.security.verify_get_api(
-        &headers,
-        &req_path,
-        q.get("ticket").map(|s| s.as_str()),
-    ) {
+    if let Err(resp) =
+        st.security
+            .verify_get_api(&headers, &req_path, q.get("ticket").map(|s| s.as_str()))
+    {
         return resp;
     }
     let Ok(ctrl) = st.hub.get_or_load(&sid) else {
@@ -1778,7 +1776,9 @@ async fn handle_workbench_get(
                     row
                 })
                 .collect();
-            json_ok(json!({ "items": items, "note": "Local session estimates, not a provider bill or remaining subscription quota." }))
+            json_ok(
+                json!({ "items": items, "note": "Local session estimates, not a provider bill or remaining subscription quota." }),
+            )
         }
         "limits" => json_ok(json!({ "items": [] })),
         "model-metadata" => {
@@ -1809,7 +1809,11 @@ async fn handle_workbench_get(
         }
         "files" => {
             let Some(sid) = q.get("session") else {
-                return api_error(StatusCode::BAD_REQUEST, "missing_session", "Missing session");
+                return api_error(
+                    StatusCode::BAD_REQUEST,
+                    "missing_session",
+                    "Missing session",
+                );
             };
             let Ok(ctrl) = st.hub.get_or_load(sid) else {
                 return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
@@ -2057,7 +2061,9 @@ async fn handle_workbench_post(
                     .and_then(|v| v.as_str())
                     .filter(|s| !s.trim().is_empty())
                 {
-                    store.api_keys.insert(name.to_string(), key.trim().to_string());
+                    store
+                        .api_keys
+                        .insert(name.to_string(), key.trim().to_string());
                 } else {
                     store.api_keys.remove(name);
                 }
@@ -2737,8 +2743,7 @@ async fn handle_session_message(
         text = "(see the image)".into();
     }
 
-    let result =
-        ctrl.send_or_queue_with_images(text, mode, image_data_urls, new_images_to_persist);
+    let result = ctrl.send_or_queue_with_images(text, mode, image_data_urls, new_images_to_persist);
     json_ok(json!({ "result": result }))
 }
 
@@ -2862,10 +2867,7 @@ async fn handle_session_rewind(
             "There is no such message to go back to.",
         );
     }
-    let force = body
-        .get("force")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let force = body.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
     let want_code = matches!(what, "code" | "both");
     let want_conv = matches!(what, "conversation" | "both");
 

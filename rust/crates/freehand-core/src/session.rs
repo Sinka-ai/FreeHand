@@ -288,8 +288,14 @@ impl SessionHandle {
 
         let prompt_content = compose_session_prompt_file(opts.interactive, opts.web);
         write_atomic_0600(&dir.join("prompt.md"), prompt_content.as_bytes())?;
-        write_atomic_0600(&dir.join("config.json"), &serde_json::to_vec_pretty(&config)?)?;
-        write_atomic_0600(&dir.join("session.json"), &serde_json::to_vec_pretty(&record)?)?;
+        write_atomic_0600(
+            &dir.join("config.json"),
+            &serde_json::to_vec_pretty(&config)?,
+        )?;
+        write_atomic_0600(
+            &dir.join("session.json"),
+            &serde_json::to_vec_pretty(&record)?,
+        )?;
         write_atomic_0600(
             &dir.join(".state").join("meta.json"),
             &serde_json::to_vec_pretty(&meta)?,
@@ -417,9 +423,7 @@ impl SessionHandle {
         let target = canon.to_string_lossy().to_string();
         let all = list_all_sessions();
         for s in all {
-            if s.record.cwd.as_deref() == Some(target.as_str())
-                || s.config.workdir == target
-            {
+            if s.record.cwd.as_deref() == Some(target.as_str()) || s.config.workdir == target {
                 return Ok(s);
             }
         }

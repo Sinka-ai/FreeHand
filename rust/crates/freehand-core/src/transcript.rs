@@ -536,7 +536,10 @@ fn classify_context_item(item: &Value) -> ContextItemInfo {
                 || item
                     .get("content")
                     .and_then(|c| c.as_array())
-                    .map(|a| a.iter().any(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_use")))
+                    .map(|a| {
+                        a.iter()
+                            .any(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_use"))
+                    })
                     .unwrap_or(false)
             {
                 "call"
@@ -546,7 +549,10 @@ fn classify_context_item(item: &Value) -> ContextItemInfo {
         } else if item
             .get("content")
             .and_then(|c| c.as_array())
-            .map(|a| a.iter().any(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_result")))
+            .map(|a| {
+                a.iter()
+                    .any(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_result"))
+            })
             .unwrap_or(false)
         {
             "result"

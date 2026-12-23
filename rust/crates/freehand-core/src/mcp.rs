@@ -196,8 +196,8 @@ pub fn get_mcp_server(name: &str) -> Result<McpServerConfig> {
         .mcp_servers
         .get(name.trim())
         .ok_or_else(|| anyhow!("unknown MCP server '{name}'"))?;
-    let spec: McpServerConfig =
-        serde_json::from_value(val.clone()).with_context(|| format!("invalid MCP config for '{name}'"))?;
+    let spec: McpServerConfig = serde_json::from_value(val.clone())
+        .with_context(|| format!("invalid MCP config for '{name}'"))?;
     if spec.command.is_none() && spec.url.is_none() {
         bail!("MCP server '{name}' has neither 'command' nor 'url'");
     }
@@ -331,11 +331,12 @@ impl StdioTransport {
                     bail!("error reading MCP server output: {e}{}", self.diag_suffix());
                 }
                 Ok(Ok(None)) => {
-                    let status = tokio::time::timeout(Duration::from_millis(200), self.child.wait())
-                        .await
-                        .ok()
-                        .and_then(|r| r.ok())
-                        .and_then(|s| s.code());
+                    let status =
+                        tokio::time::timeout(Duration::from_millis(200), self.child.wait())
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .and_then(|s| s.code());
                     match status {
                         Some(code) => bail!(
                             "MCP server stopped (exit status {code}){}",
@@ -562,9 +563,9 @@ impl HttpTransport {
     }
 
     fn receive(&mut self) -> Result<Value> {
-        self.inbox
-            .pop_front()
-            .ok_or_else(|| anyhow!("MCP server response did not contain the expected JSON-RPC reply"))
+        self.inbox.pop_front().ok_or_else(|| {
+            anyhow!("MCP server response did not contain the expected JSON-RPC reply")
+        })
     }
 }
 
@@ -756,11 +757,17 @@ impl McpClient {
                 Some(Value::String(s)) if s.is_empty() => return Ok(tools),
                 Some(Value::String(next_c)) => {
                     if !seen_cursors.insert(next_c.clone()) {
-                        bail!("MCP server '{}' returned a repeated tools/list cursor", self.name);
+                        bail!(
+                            "MCP server '{}' returned a repeated tools/list cursor",
+                            self.name
+                        );
                     }
                     cursor = Some(next_c.clone());
                 }
-                _ => bail!("MCP server '{}' returned an invalid tools/list nextCursor", self.name),
+                _ => bail!(
+                    "MCP server '{}' returned an invalid tools/list nextCursor",
+                    self.name
+                ),
             }
         }
         bail!("MCP server '{}' tool list exceeded 50 pages", self.name);
@@ -837,10 +844,8 @@ pub fn format_mcp_result_text(result: &Value, save_dir: Option<&Path>) -> String
                     };
                     let folder = match save_dir {
                         Some(d) => d.to_path_buf(),
-                        None => std::env::temp_dir().join(format!(
-                            "freehand-mcp-{}",
-                            std::process::id()
-                        )),
+                        None => std::env::temp_dir()
+                            .join(format!("freehand-mcp-{}", std::process::id())),
                     };
                     let _ = fs::create_dir_all(&folder);
                     let file_path = folder.join(format!("{kind}-{}.{ext}", out.len() + 1));

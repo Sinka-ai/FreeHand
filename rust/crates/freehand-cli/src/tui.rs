@@ -678,7 +678,9 @@ impl TuiApp {
             AgentEvent::Title { title } => {
                 self.session.record.title = title;
             }
-            AgentEvent::TurnEnd { status, summary, .. } => {
+            AgentEvent::TurnEnd {
+                status, summary, ..
+            } => {
                 if status == "error" {
                     self.entries.push(ChatEntry::Error(summary));
                 } else if status == "interrupted" {
@@ -716,11 +718,7 @@ fn filter_sessions_for_resume(workdir: &str, all_folders: bool) -> Vec<SessionHa
         .to_string();
     all.into_iter()
         .filter(|s| {
-            let s_cwd = s
-                .record
-                .cwd
-                .as_deref()
-                .unwrap_or(&s.config.workdir);
+            let s_cwd = s.record.cwd.as_deref().unwrap_or(&s.config.workdir);
             let s_canon = fs::canonicalize(s_cwd)
                 .unwrap_or_else(|_| PathBuf::from(s_cwd))
                 .to_string_lossy()
@@ -1522,22 +1520,24 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
                         .messages
                         .get(target_idx)
                         .and_then(|m| m.commit.clone())
-                        .or_else(|| snaps.load_entries().get(target_idx).map(|e| e.commit.clone()));
+                        .or_else(|| {
+                            snaps
+                                .load_entries()
+                                .get(target_idx)
+                                .map(|e| e.commit.clone())
+                        });
 
                     match commit_opt {
                         Some(commit) => {
                             match snaps.rewind_code_to(&commit, st.awaiting_force_confirm) {
                                 Ok(code_out) => {
-                                    summary_parts.push(format!(
-                                        "{} file(s) restored",
-                                        code_out.files.len()
-                                    ));
+                                    summary_parts
+                                        .push(format!("{} file(s) restored", code_out.files.len()));
                                     app.project_files_loaded_at = None;
                                 }
                                 Err(e) => {
-                                    app.entries.push(ChatEntry::Error(format!(
-                                        "Code rewind failed: {e}"
-                                    )));
+                                    app.entries
+                                        .push(ChatEntry::Error(format!("Code rewind failed: {e}")));
                                     return;
                                 }
                             }
@@ -1570,9 +1570,8 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
                             ));
                         }
                         Err(e) => {
-                            app.entries.push(ChatEntry::Error(format!(
-                                "Conversation rewind failed: {e}"
-                            )));
+                            app.entries
+                                .push(ChatEntry::Error(format!("Conversation rewind failed: {e}")));
                             return;
                         }
                     }
@@ -1592,10 +1591,8 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
                 match key.code {
                     KeyCode::Char('a') => {
                         st.all_folders = !st.all_folders;
-                        st.sessions = filter_sessions_for_resume(
-                            &app.session.config.workdir,
-                            st.all_folders,
-                        );
+                        st.sessions =
+                            filter_sessions_for_resume(&app.session.config.workdir, st.all_folders);
                         if st.selected_idx >= st.sessions.len() {
                             st.selected_idx = st.sessions.len().saturating_sub(1);
                         }
@@ -1667,9 +1664,8 @@ fn handle_modal_key(app: &mut TuiApp, key: KeyEvent) {
                                 app.entries = hydrate_entries(&app.session);
                                 app.scroll_from_bottom = 0;
                                 app.project_files_loaded_at = None;
-                                app.entries.push(ChatEntry::Notice(format!(
-                                    "Resumed session {title}."
-                                )));
+                                app.entries
+                                    .push(ChatEntry::Notice(format!("Resumed session {title}.")));
                                 return;
                             }
                             Err(e) => {
@@ -1791,7 +1787,10 @@ fn handle_slash_command(
                         UserCommandKind::Skill => " (skill)",
                         _ => "",
                     };
-                    msg.push_str(&format!("\n    /{}{} — {}", c.name, kind_tag, c.description));
+                    msg.push_str(&format!(
+                        "\n    /{}{} — {}",
+                        c.name, kind_tag, c.description
+                    ));
                 }
             }
             app.entries.push(ChatEntry::Notice(msg));
@@ -2161,7 +2160,9 @@ fn handle_slash_command(
                             .into(),
                     );
                 } else if has_editor {
-                    lines.push("  Tip: Run `/context edit` to edit transcript.json in $EDITOR.".into());
+                    lines.push(
+                        "  Tip: Run `/context edit` to edit transcript.json in $EDITOR.".into(),
+                    );
                 }
                 app.entries.push(ChatEntry::Notice(lines.join("\n")));
             }
@@ -2183,7 +2184,10 @@ fn handle_slash_command(
                     } else {
                         ""
                     };
-                    lines.push(format!("  • {:<16} [{}] {}{persist}", s.name, s.transport, s.target));
+                    lines.push(format!(
+                        "  • {:<16} [{}] {}{persist}",
+                        s.name, s.transport, s.target
+                    ));
                 }
                 lines.push("  Tip: `/mcp <name>` queries live tools from a server.".into());
                 app.entries.push(ChatEntry::Notice(lines.join("\n")));
@@ -2289,9 +2293,8 @@ fn handle_slash_command(
             } else if arg.eq_ignore_ascii_case("light") {
                 ThemeMode::Light
             } else {
-                app.entries.push(ChatEntry::Error(
-                    "Usage: /theme [dark|light]".into(),
-                ));
+                app.entries
+                    .push(ChatEntry::Error("Usage: /theme [dark|light]".into()));
                 return None;
             };
             app.theme = next_theme;
@@ -2507,7 +2510,11 @@ pub fn fuzzy_match_files(files: &[String], query: &str, limit: usize) -> Vec<Str
         scored.push((tier, f.len(), f));
     }
 
-    scored.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)).then_with(|| a.2.cmp(b.2)));
+    scored.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(b.2))
+    });
     scored
         .into_iter()
         .take(limit)
@@ -2584,10 +2591,7 @@ fn draw_header(f: &mut Frame, area: Rect, app: &TuiApp, pal: &ThemePalette) {
                 .bg(pal.accent)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            format!(" rs v{VERSION} "),
-            Style::default().fg(pal.dim),
-        ),
+        Span::styled(format!(" rs v{VERSION} "), Style::default().fg(pal.dim)),
         Span::styled(
             format!(
                 "{} ({}) ",
@@ -2633,18 +2637,13 @@ fn draw_timeline(f: &mut Frame, area: Rect, app: &TuiApp, pal: &ThemePalette) {
             ChatEntry::Thinking(text) => match app.thinking_mode {
                 ThinkingMode::Off => {}
                 ThinkingMode::Titles => {
-                    let first = text
-                        .lines()
-                        .find(|l| !l.trim().is_empty())
-                        .unwrap_or("…");
+                    let first = text.lines().find(|l| !l.trim().is_empty()).unwrap_or("…");
                     let preview: String = first.chars().take(100).collect();
                     lines.push(Line::from(vec![
                         Span::styled("  💭 ", Style::default().fg(pal.dim)),
                         Span::styled(
                             preview,
-                            Style::default()
-                                .fg(pal.dim)
-                                .add_modifier(Modifier::ITALIC),
+                            Style::default().fg(pal.dim).add_modifier(Modifier::ITALIC),
                         ),
                     ]));
                 }
@@ -2654,9 +2653,7 @@ fn draw_timeline(f: &mut Frame, area: Rect, app: &TuiApp, pal: &ThemePalette) {
                             Span::styled("  💭 ", Style::default().fg(pal.dim)),
                             Span::styled(
                                 l.to_string(),
-                                Style::default()
-                                    .fg(pal.dim)
-                                    .add_modifier(Modifier::ITALIC),
+                                Style::default().fg(pal.dim).add_modifier(Modifier::ITALIC),
                             ),
                         ]));
                     }
@@ -2756,9 +2753,7 @@ fn draw_timeline(f: &mut Frame, area: Rect, app: &TuiApp, pal: &ThemePalette) {
                     Span::styled("  ⚡ ", Style::default().fg(pal.spark)),
                     Span::styled(
                         format!("Context updated: {note}{delta_str}"),
-                        Style::default()
-                            .fg(pal.spark)
-                            .add_modifier(Modifier::BOLD),
+                        Style::default().fg(pal.spark).add_modifier(Modifier::BOLD),
                     ),
                 ]));
             }
@@ -2821,11 +2816,7 @@ fn draw_meter(f: &mut Frame, area: Rect, app: &TuiApp, pal: &ThemePalette) {
         bar.push(EIGHTHS[idx]);
     }
 
-    let bar_color = if app
-        .slam_until
-        .map(|t| Instant::now() < t)
-        .unwrap_or(false)
-    {
+    let bar_color = if app.slam_until.map(|t| Instant::now() < t).unwrap_or(false) {
         pal.spark
     } else if ratio < 0.5 {
         pal.ok
@@ -3048,13 +3039,7 @@ fn draw_rewind_modal(f: &mut Frame, screen: Rect, st: &RewindModalState, pal: &T
         0
     };
     let mut msg_lines = Vec::new();
-    for (idx, m) in st
-        .messages
-        .iter()
-        .enumerate()
-        .skip(start)
-        .take(list_h)
-    {
+    for (idx, m) in st.messages.iter().enumerate().skip(start).take(list_h) {
         let is_sel = idx == st.selected_idx;
         let first_line = m
             .text
@@ -3107,7 +3092,9 @@ fn draw_rewind_modal(f: &mut Frame, screen: Rect, st: &RewindModalState, pal: &T
             Ok(files) => {
                 prev_lines.push(Line::from(Span::styled(
                     format!(" Affected files ({}):", files.len()),
-                    Style::default().fg(pal.heading_fg).add_modifier(Modifier::BOLD),
+                    Style::default()
+                        .fg(pal.heading_fg)
+                        .add_modifier(Modifier::BOLD),
                 )));
                 for fp in files.iter().take(5) {
                     let tag = if fp.conflict {

@@ -314,11 +314,7 @@ impl TerminalHub {
                 let mut buf = [0u8; 16_384];
                 loop {
                     let n = unsafe {
-                        libc::read(
-                            reader_fd,
-                            buf.as_mut_ptr() as *mut libc::c_void,
-                            buf.len(),
-                        )
+                        libc::read(reader_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
                     };
                     if n > 0 {
                         sb_reader.lock().unwrap().push_bytes(&buf[..n as usize]);
@@ -517,13 +513,8 @@ impl TerminalHub {
     }
 
     pub fn close_all_sync(&self) {
-        let drained: Vec<Arc<ManagedTerminal>> = self
-            .terms
-            .lock()
-            .unwrap()
-            .drain()
-            .map(|(_, v)| v)
-            .collect();
+        let drained: Vec<Arc<ManagedTerminal>> =
+            self.terms.lock().unwrap().drain().map(|(_, v)| v).collect();
         for term in drained {
             Self::terminate_sync(&term);
         }

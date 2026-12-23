@@ -949,14 +949,12 @@ fn doing_with_preserved_label(
     new_kind: &str,
     override_label: Option<&str>,
 ) -> Value {
-    let label = override_label
-        .map(|s| s.to_string())
-        .or_else(|| {
-            prev.as_ref()
-                .and_then(|v| v.get("label"))
-                .and_then(|l| l.as_str())
-                .map(|s| s.to_string())
-        });
+    let label = override_label.map(|s| s.to_string()).or_else(|| {
+        prev.as_ref()
+            .and_then(|v| v.get("label"))
+            .and_then(|l| l.as_str())
+            .map(|s| s.to_string())
+    });
     match label {
         Some(l) if !l.is_empty() => json!({ "kind": new_kind, "label": l }),
         _ => json!({ "kind": new_kind }),
@@ -1219,7 +1217,10 @@ pub fn decode_base64_image_payload(raw: &str) -> anyhow::Result<(Vec<u8>, String
     } else {
         trimmed
     };
-    let clean_b64: String = b64_part.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let clean_b64: String = b64_part
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
     let bytes = base64::engine::general_purpose::STANDARD.decode(&clean_b64)?;
     let (_, mime) = detect_image_ext_and_mime(&bytes).unwrap_or((".png", "image/png"));
     let data_url = format!(
@@ -1692,10 +1693,7 @@ pub fn paginate_session_history(
                 "Invalid history cursor.",
             ));
         };
-        if turn_idx == 0
-            || turn_idx >= turns.len()
-            || turns[turn_idx].offset != byte_off
-        {
+        if turn_idx == 0 || turn_idx >= turns.len() || turns[turn_idx].offset != byte_off {
             return Err((
                 StatusCode::CONFLICT,
                 "history_changed",

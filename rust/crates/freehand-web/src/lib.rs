@@ -215,9 +215,7 @@ mod tests {
         assert_eq!(t2["ticket"].as_str().unwrap(), ticket);
 
         let boot_js = client
-            .get(format!(
-                "{base}/api/workbench/bootstrap.js?ticket={ticket}"
-            ))
+            .get(format!("{base}/api/workbench/bootstrap.js?ticket={ticket}"))
             .send()
             .await
             .unwrap()
@@ -500,7 +498,10 @@ mod tests {
         assert_eq!(preview_meta["kind"], "html");
         let preview_url = preview_meta["preview_url"].as_str().unwrap();
         let preview_port = srv.state.html_previews.port().await.unwrap();
-        assert_ne!(preview_port, srv.port, "preview server MUST run on a separate port/origin");
+        assert_ne!(
+            preview_port, srv.port,
+            "preview server MUST run on a separate port/origin"
+        );
         assert!(preview_url.starts_with(&format!("http://127.0.0.1:{preview_port}/")));
 
         // 1. Fetch HTML over preview origin -> 200 + sandbox CSP
@@ -627,8 +628,11 @@ mod tests {
                 "content": [{ "type": "output_text", "text": "Edited main.txt in turn 0." }]
             }));
             tm.save(true).unwrap();
-            g.session
-                .append_journal("user", 1, json!({"text": "First prompt", "images": 0, "n": 0}));
+            g.session.append_journal(
+                "user",
+                1,
+                json!({"text": "First prompt", "images": 0, "n": 0}),
+            );
             g.session.append_journal(
                 "assistant",
                 1,
@@ -726,7 +730,11 @@ mod tests {
         assert!(work.join("keep.txt").exists());
 
         // 3. Simulate conflicting post-turn user edit on `main.txt`, check `rewind-preview`
-        fs::write(work.join("main.txt"), "USER CONFLICTING EDIT\nline 2\nline 3\n").unwrap();
+        fs::write(
+            work.join("main.txt"),
+            "USER CONFLICTING EDIT\nline 2\nline 3\n",
+        )
+        .unwrap();
 
         let preview: Value = client
             .get(format!("{base}/api/sessions/{sid}/rewind-preview?n=0"))
@@ -824,7 +832,11 @@ mod tests {
             .current_dir(&work)
             .status()
             .unwrap();
-        fs::write(work.join("data.csv"), "name,score\n\"Alice, A.\",95\nBob,88\n").unwrap();
+        fs::write(
+            work.join("data.csv"),
+            "name,score\n\"Alice, A.\",95\nBob,88\n",
+        )
+        .unwrap();
         StdCommand::new("git")
             .args(["add", "data.csv"])
             .current_dir(&work)

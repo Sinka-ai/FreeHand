@@ -315,7 +315,8 @@ pub fn prepare_compaction(
         return None;
     }
     let first_txt = content_plain_text(items[0].get("content"));
-    let has_prev = first_txt.starts_with(COMPACTION_PREFIX) && first_txt.ends_with(COMPACTION_SUFFIX);
+    let has_prev =
+        first_txt.starts_with(COMPACTION_PREFIX) && first_txt.ends_with(COMPACTION_SUFFIX);
     let start = usize::from(has_prev);
     let previous_summary = if has_prev {
         first_txt[COMPACTION_PREFIX.len()..first_txt.len() - COMPACTION_SUFFIX.len()].to_string()
@@ -424,7 +425,10 @@ pub fn serialize_items_for_summary(items: &[Value]) -> String {
         }
         if kind == "function_call" {
             let name = item.get("name").and_then(|v| v.as_str()).unwrap_or("bash");
-            let args = item.get("arguments").and_then(|v| v.as_str()).unwrap_or("{}");
+            let args = item
+                .get("arguments")
+                .and_then(|v| v.as_str())
+                .unwrap_or("{}");
             lines.push(format!("[Assistant tool call]: {name}({args})"));
             continue;
         }
@@ -535,7 +539,10 @@ pub fn build_compacted_transcript_items(
     summary_text: &str,
     kept_items: &[Value],
 ) -> Vec<Value> {
-    let wrapped = format!("{COMPACTION_PREFIX}{}{COMPACTION_SUFFIX}", summary_text.trim());
+    let wrapped = format!(
+        "{COMPACTION_PREFIX}{}{COMPACTION_SUFFIX}",
+        summary_text.trim()
+    );
     let summary_item = match provider {
         "openai-responses" | "azure" => json!({
             "type": "message",

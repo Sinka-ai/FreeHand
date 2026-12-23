@@ -10,9 +10,17 @@ const INDEX_HTML: &str = include_str!("../../../../src/freehand/web/index.html")
 
 pub fn render_index_html(web_theme: Option<&str>) -> String {
     match web_theme.unwrap_or("dark") {
-        "light" => INDEX_HTML.replacen("<html lang=\"en\">", "<html lang=\"en\" data-theme=\"light\">", 1),
+        "light" => INDEX_HTML.replacen(
+            "<html lang=\"en\">",
+            "<html lang=\"en\" data-theme=\"light\">",
+            1,
+        ),
         "system" => INDEX_HTML.to_string(),
-        _ => INDEX_HTML.replacen("<html lang=\"en\">", "<html lang=\"en\" data-theme=\"dark\">", 1),
+        _ => INDEX_HTML.replacen(
+            "<html lang=\"en\">",
+            "<html lang=\"en\" data-theme=\"dark\">",
+            1,
+        ),
     }
 }
 

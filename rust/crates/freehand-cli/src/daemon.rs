@@ -197,8 +197,7 @@ pub async fn ensure_background_web(
                 .and_then(|v| v.as_str())
                 .unwrap_or(&existing.version)
                 .to_string();
-            let port_matches =
-                port == 0 || existing.url.contains(&format!("127.0.0.1:{port}/"));
+            let port_matches = port == 0 || existing.url.contains(&format!("127.0.0.1:{port}/"));
             let same_version_and_build =
                 ping_version == VERSION && existing.build == current_build && port_matches;
 
@@ -213,10 +212,7 @@ pub async fn ensure_background_web(
                 return Ok(outcome);
             }
 
-            let busy = ping
-                .get("busy")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let busy = ping.get("busy").and_then(|v| v.as_bool()).unwrap_or(false);
             if busy {
                 let outcome = EnsureDaemonOutcome {
                     url: existing.url.clone(),
@@ -361,7 +357,10 @@ pub async fn run_web_daemon(cwd: PathBuf, port: u16) -> Result<()> {
         version: VERSION.to_string(),
         started: srv.state.started_at,
     };
-    write_atomic_0600(&daemon_state_path(), &serde_json::to_vec_pretty(&state_doc)?)?;
+    write_atomic_0600(
+        &daemon_state_path(),
+        &serde_json::to_vec_pretty(&state_doc)?,
+    )?;
 
     let idle_limit_s: f64 = std::env::var("FREEHAND_WEB_IDLE_S")
         .ok()

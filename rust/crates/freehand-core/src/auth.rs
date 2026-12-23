@@ -125,7 +125,11 @@ pub fn key_env_for_config(cfg: &SessionConfig) -> Option<String> {
     let base = cfg.api_base.trim_end_matches('/');
     for svc in SERVICES {
         if let Some(env_name) = svc.api_key_env {
-            if svc.api_base.trim_end_matches('/').eq_ignore_ascii_case(base) {
+            if svc
+                .api_base
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(base)
+            {
                 return Some(env_name.to_string());
             }
         }
@@ -319,7 +323,9 @@ pub fn save_service_api_key(service_or_env: &str, key: &str) -> Result<String> {
         service_or_env.to_string()
     };
     let mut store = AuthStore::load();
-    store.api_keys.insert(env_name.clone(), key.trim().to_string());
+    store
+        .api_keys
+        .insert(env_name.clone(), key.trim().to_string());
     store.save()?;
     Ok(env_name)
 }
@@ -369,9 +375,7 @@ pub fn list_credential_statuses() -> Vec<CredentialStatusItem> {
         } else {
             String::new()
         },
-        detail: oauth_acc
-            .and_then(|a| a.email.clone())
-            .unwrap_or_default(),
+        detail: oauth_acc.and_then(|a| a.email.clone()).unwrap_or_default(),
         provider: "openai-responses".into(),
         primary: true,
     });
@@ -405,9 +409,12 @@ pub fn list_credential_statuses() -> Vec<CredentialStatusItem> {
                 source = "google-adc";
             }
         } else if !present && svc.id == "copilot" {
-            let has_gh_env = ["GH_TOKEN", "GITHUB_TOKEN"]
-                .iter()
-                .any(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()).is_some());
+            let has_gh_env = ["GH_TOKEN", "GITHUB_TOKEN"].iter().any(|k| {
+                std::env::var(k)
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .is_some()
+            });
             if has_gh_env {
                 present = true;
                 source = "environment";

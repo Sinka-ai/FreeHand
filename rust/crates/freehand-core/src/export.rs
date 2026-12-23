@@ -182,10 +182,11 @@ fn extract_data_urls_from_item(val: &Value, blobs_dir: &Path, out: &mut Vec<Stri
                     }
                 }
             } else if kind == "image_url" {
-                if let Some(u) = map
-                    .get("image_url")
-                    .and_then(|iu| iu.get("url").and_then(|v| v.as_str()).or_else(|| iu.as_str()))
-                {
+                if let Some(u) = map.get("image_url").and_then(|iu| {
+                    iu.get("url")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| iu.as_str())
+                }) {
                     if let Some(resolved) = resolve_stored_image_ref(u, blobs_dir) {
                         out.push(resolved);
                     }
@@ -416,7 +417,10 @@ fn load_export_timeline(session: &SessionHandle) -> Vec<ExportItem> {
                     .and_then(|s| s.as_str())
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| {
-                        let b = ev.get("tokens_before").and_then(|v| v.as_u64()).unwrap_or(0);
+                        let b = ev
+                            .get("tokens_before")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0);
                         let a = ev
                             .get("estimated_tokens_after")
                             .or_else(|| ev.get("tokens_after"))
@@ -654,7 +658,10 @@ fn render_inline_markdown(line: &str, workdir: &Path, session_dir: &Path) -> Str
                         html_escape(&alt),
                         html_escape(&data_url)
                     ));
-                } else if src.starts_with("https://") || src.starts_with("http://") || src.starts_with("data:image/") {
+                } else if src.starts_with("https://")
+                    || src.starts_with("http://")
+                    || src.starts_with("data:image/")
+                {
                     out.push_str(&format!(
                         "<img class=\"att\" alt=\"{}\" src=\"{}\">",
                         html_escape(&alt),
@@ -730,7 +737,8 @@ fn parse_bracket_paren(chars: &[char]) -> Option<(String, String, usize)> {
     if chars.get(close_bracket + 1) != Some(&'(') {
         return None;
     }
-    let close_paren = chars[close_bracket + 2..].iter().position(|&c| c == ')')? + close_bracket + 2;
+    let close_paren =
+        chars[close_bracket + 2..].iter().position(|&c| c == ')')? + close_bracket + 2;
     let label: String = chars[1..close_bracket].iter().collect();
     let target: String = chars[close_bracket + 2..close_paren].iter().collect();
     Some((label, target.trim().to_string(), close_paren + 1))
@@ -781,7 +789,12 @@ fn render_markdown_to_html(md: &str, workdir: &Path, session_dir: &Path) -> Stri
         if !items.is_empty() {
             let lis = items
                 .iter()
-                .map(|it| format!("<li>{}</li>", render_inline_markdown(it, workdir, session_dir)))
+                .map(|it| {
+                    format!(
+                        "<li>{}</li>",
+                        render_inline_markdown(it, workdir, session_dir)
+                    )
+                })
                 .collect::<String>();
             out.push(format!("<ul>{lis}</ul>"));
             items.clear();
@@ -1019,7 +1032,10 @@ pub fn export_session_html(session: &SessionHandle) -> String {
                 entries_html.push(format!("<div class=\"entry\">{card}</div>"));
             }
             ExportItem::ContextNote { note } => {
-                entries_html.push(format!("<div class=\"note\">✂ {}</div>", html_escape(&note)));
+                entries_html.push(format!(
+                    "<div class=\"note\">✂ {}</div>",
+                    html_escape(&note)
+                ));
             }
         }
     }

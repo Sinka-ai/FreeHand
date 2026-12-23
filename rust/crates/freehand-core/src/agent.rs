@@ -367,18 +367,10 @@ impl Agent {
                     end_status = "interrupted".into();
                     break;
                 }
-                Err(ref err)
-                    if is_context_overflow_error(err) && !overflow_compacted_this_step =>
-                {
+                Err(ref err) if is_context_overflow_error(err) && !overflow_compacted_this_step => {
                     overflow_compacted_this_step = true;
                     if let Ok(Some(_)) = self
-                        .compact_internal(
-                            true,
-                            "overflow",
-                            trace.as_mut(),
-                            &emit,
-                            cancel.clone(),
-                        )
+                        .compact_internal(true, "overflow", trace.as_mut(), &emit, cancel.clone())
                         .await
                     {
                         continue;
@@ -866,9 +858,7 @@ impl Agent {
                 self.session.meta.transcript_edits += 1;
                 self.session.meta.last_context_tokens = tokens_after;
                 let tail_clause = if tail_items > 0 {
-                    format!(
-                        "; the {tail_items} items of the current turn were appended after them"
-                    )
+                    format!("; the {tail_items} items of the current turn were appended after them")
                 } else {
                     String::new()
                 };

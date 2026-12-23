@@ -681,8 +681,12 @@ pub fn lookup_model_icon_slug(model: &str) -> Option<String> {
     if let Some(rules) = root.get("rules").and_then(|r| r.as_array()) {
         for rule in rules {
             if let (Some(pat), Some(icon)) = (
-                rule.get("match").or_else(|| rule.get("prefix")).and_then(|v| v.as_str()),
-                rule.get("icon").or_else(|| rule.get("slug")).and_then(|v| v.as_str()),
+                rule.get("match")
+                    .or_else(|| rule.get("prefix"))
+                    .and_then(|v| v.as_str()),
+                rule.get("icon")
+                    .or_else(|| rule.get("slug"))
+                    .and_then(|v| v.as_str()),
             ) {
                 if lower.contains(&pat.to_lowercase()) {
                     return Some(icon.to_string());
@@ -692,7 +696,11 @@ pub fn lookup_model_icon_slug(model: &str) -> Option<String> {
     }
     if lower.contains("claude") || lower.contains("anthropic") {
         Some("anthropic".into())
-    } else if lower.contains("gpt") || lower.starts_with("o1") || lower.starts_with("o3") || lower.starts_with("o4") {
+    } else if lower.contains("gpt")
+        || lower.starts_with("o1")
+        || lower.starts_with("o3")
+        || lower.starts_with("o4")
+    {
         Some("openai".into())
     } else if lower.contains("gemini") {
         Some("gemini".into())
@@ -742,11 +750,17 @@ pub fn lookup_pricing(cfg: &SessionConfig, input_tokens: u64) -> Option<TokenPri
         Some(per_million(2.00, 0.50, 0.0, 8.00))
     } else if m.starts_with("o4-mini") {
         Some(per_million(1.10, 0.275, 0.0, 4.40))
-    } else if m.contains("claude-opus-5") || m.contains("claude-opus-4-5") || m.contains("claude-opus-4.5") {
+    } else if m.contains("claude-opus-5")
+        || m.contains("claude-opus-4-5")
+        || m.contains("claude-opus-4.5")
+    {
         Some(per_million(5.00, 0.50, 6.25, 25.0))
     } else if m.contains("claude-opus") {
         Some(per_million(15.0, 1.50, 18.75, 75.0))
-    } else if m.contains("claude-sonnet") || m.contains("claude-3-7") || m.contains("claude-3-5-sonnet") {
+    } else if m.contains("claude-sonnet")
+        || m.contains("claude-3-7")
+        || m.contains("claude-3-5-sonnet")
+    {
         Some(per_million(3.00, 0.30, 3.75, 15.0))
     } else if m.contains("claude-haiku") {
         Some(per_million(0.80, 0.08, 1.00, 4.00))

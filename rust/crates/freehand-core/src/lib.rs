@@ -31,9 +31,7 @@ mod tests {
     };
     use crate::config::SessionConfig;
     use crate::export::{export_session_html, export_session_markdown};
-    use crate::mcp::{
-        call_mcp_tool_with_config, list_mcp_tools_with_config, McpServerConfig,
-    };
+    use crate::mcp::{call_mcp_tool_with_config, list_mcp_tools_with_config, McpServerConfig};
     use crate::oauth::{
         b64url_nopad, decode_jwt_claims, get_or_create_host_id, logout_chatgpt_oauth,
         pkce_s256_challenge, start_chatgpt_oauth_flow, ChatGptOAuthOptions,
@@ -510,9 +508,7 @@ mod tests {
             ..Default::default()
         };
         vx_claude.extra.insert("project".into(), json!("demo-proj"));
-        vx_claude
-            .extra
-            .insert("location".into(), json!("us-east5"));
+        vx_claude.extra.insert("location".into(), json!("us-east5"));
         assert_eq!(
             format_vertex_claude_url(&vx_claude),
             "https://aiplatform.googleapis.com/v1/projects/demo-proj/locations/us-east5/publishers/anthropic/models/claude-opus-5-5:streamRawPredict"
@@ -832,7 +828,10 @@ mod tests {
             fs::read_to_string(work_dir.join("safe.txt")).unwrap(),
             "safe_ok"
         );
-        assert!(hook_marker.is_file(), "turn_end hook did not write payload!");
+        assert!(
+            hook_marker.is_file(),
+            "turn_end hook did not write payload!"
+        );
 
         // Explicit compaction test (`compact_now`)
         let (comp_tx, mut comp_rx) = mpsc::unbounded_channel();
@@ -995,7 +994,10 @@ for raw in sys.stdin:
         // AND testing automatic context-overflow (HTTP 413) fallback compaction!
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
-        std::env::set_var("FREEHAND_GITHUB_API_BASE", format!("http://127.0.0.1:{port}"));
+        std::env::set_var(
+            "FREEHAND_GITHUB_API_BASE",
+            format!("http://127.0.0.1:{port}"),
+        );
         std::env::set_var("COPILOT_GITHUB_TOKEN", "gho_mock_github_oauth_tok");
 
         let chat_calls = Arc::new(AtomicUsize::new(0));

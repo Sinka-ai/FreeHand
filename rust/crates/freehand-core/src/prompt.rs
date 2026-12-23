@@ -32,14 +32,10 @@ pub fn compose_session_prompt_file(interactive: bool, web: bool) -> String {
     s
 }
 
-pub fn render_runtime_prompt(
-    session_dir: &Path,
-    provider: &str,
-    progress_updates: bool,
-) -> String {
+pub fn render_runtime_prompt(session_dir: &Path, provider: &str, progress_updates: bool) -> String {
     let prompt_file = session_dir.join("prompt.md");
-    let template = fs::read_to_string(&prompt_file)
-        .unwrap_or_else(|_| BASE_PROMPT_TEMPLATE.to_string());
+    let template =
+        fs::read_to_string(&prompt_file).unwrap_or_else(|_| BASE_PROMPT_TEMPLATE.to_string());
     let transcript_path = session_dir.join("transcript.json");
     let mut rendered = template
         .replace("{transcript_path}", &transcript_path.to_string_lossy())
@@ -125,7 +121,10 @@ fn parse_skill_frontmatter(text: &str, dir: &Path) -> (String, String, bool) {
     let mut desc = String::new();
     let mut model_inv = true;
 
-    if let Some(rest) = text.strip_prefix("---\n").or_else(|| text.strip_prefix("---\r\n")) {
+    if let Some(rest) = text
+        .strip_prefix("---\n")
+        .or_else(|| text.strip_prefix("---\r\n"))
+    {
         if let Some(end) = rest.find("\n---") {
             let header = &rest[..end];
             for line in header.lines() {

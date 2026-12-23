@@ -29,9 +29,7 @@ use freehand_core::oauth::{
     DEFAULT_OAUTH_PORT,
 };
 use freehand_core::prompt::discover_skills;
-use freehand_core::session::{
-    list_all_sessions, trash_session, CreateSessionOpts, SessionHandle,
-};
+use freehand_core::session::{list_all_sessions, trash_session, CreateSessionOpts, SessionHandle};
 use freehand_core::stats_gc::{
     collect_usage_stats, format_bytes_human, run_garbage_collection, sync_models_catalog,
 };
@@ -300,9 +298,7 @@ enum McpSubcommand {
         argv: Vec<String>,
     },
     /// Remove a configured MCP server
-    Remove {
-        name: String,
-    },
+    Remove { name: String },
     /// List tools advertised by an MCP server (or inspect one tool's schema)
     Tools {
         name: String,
@@ -768,9 +764,9 @@ async fn handle_subcommand(cmd: Commands, top_overrides: AcpSessionOverrides) ->
                     }
                     Ok(0)
                 }
-                other => bail!(
-                    "Unknown sessions action '{other}'. Expected `list`, `export`, or `rm`."
-                ),
+                other => {
+                    bail!("Unknown sessions action '{other}'. Expected `list`, `export`, or `rm`.")
+                }
             }
         }
 
@@ -783,9 +779,11 @@ async fn handle_subcommand(cmd: Commands, top_overrides: AcpSessionOverrides) ->
             let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
             let target_id = match id {
                 Some(sid) => sid,
-                None => SessionHandle::latest_for_cwd(&cwd)
-                    .context("no session found in current directory (pass a session ID)")?
-                    .id,
+                None => {
+                    SessionHandle::latest_for_cwd(&cwd)
+                        .context("no session found in current directory (pass a session ID)")?
+                        .id
+                }
             };
 
             if verify {
@@ -921,7 +919,9 @@ async fn handle_subcommand(cmd: Commands, top_overrides: AcpSessionOverrides) ->
             Ok(0)
         }
 
-        Commands::Mcp { action } => handle_mcp_subcommand(action.unwrap_or(McpSubcommand::List)).await,
+        Commands::Mcp { action } => {
+            handle_mcp_subcommand(action.unwrap_or(McpSubcommand::List)).await
+        }
 
         Commands::Acp {
             model,
@@ -1058,8 +1058,7 @@ async fn handle_login(
 
     // 2. Google Vertex AI (`vertex` / `vertex-claude`) using ADC or optional `--key`
     if key_env.is_none()
-        && (service.eq_ignore_ascii_case("vertex")
-            || service.eq_ignore_ascii_case("vertex-claude"))
+        && (service.eq_ignore_ascii_case("vertex") || service.eq_ignore_ascii_case("vertex-claude"))
         && key.is_none()
     {
         let preset = find_service(service).unwrap();
@@ -1081,9 +1080,7 @@ async fn handle_login(
                 "https://aiplatform.googleapis.com/v1/projects/{resolved_proj}/locations/{loc}/endpoints/openapi"
             )
         } else {
-            format!(
-                "https://aiplatform.googleapis.com/v1/projects/{resolved_proj}/locations/{loc}"
-            )
+            format!("https://aiplatform.googleapis.com/v1/projects/{resolved_proj}/locations/{loc}")
         };
 
         let mut cfg = UserConfig::load();
@@ -1363,7 +1360,10 @@ async fn handle_mcp_subcommand(action: McpSubcommand) -> Result<i32> {
             persistent,
             argv,
         } => {
-            let has_url = url.as_deref().map(|s| !s.trim().is_empty()).unwrap_or(false);
+            let has_url = url
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
             let has_cmd = !argv.is_empty();
             if has_url == has_cmd {
                 bail!(
@@ -1535,8 +1535,7 @@ async fn handle_check(
 ) -> Result<i32> {
     let preset = match service.as_deref() {
         Some(svc_name) => Some(
-            find_service(svc_name)
-                .ok_or_else(|| anyhow!("unknown service preset '{svc_name}'"))?,
+            find_service(svc_name).ok_or_else(|| anyhow!("unknown service preset '{svc_name}'"))?,
         ),
         None => None,
     };
@@ -1751,10 +1750,7 @@ fn handle_doctor() -> Result<i32> {
             "  [WARN] model credentials (none found; run `freehand login` or set $OPENAI_API_KEY / $ANTHROPIC_API_KEY)"
         );
     } else {
-        println!(
-            "  [OK] model credentials ({})",
-            active_creds.join(", ")
-        );
+        println!("  [OK] model credentials ({})", active_creds.join(", "));
     }
 
     // 5. Configured MCP servers
@@ -1897,7 +1893,9 @@ mod tests {
 
         // 2. Request before initialize -> -32600
         client_w
-            .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"authenticate\",\"params\":{}}\n")
+            .write_all(
+                b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"authenticate\",\"params\":{}}\n",
+            )
             .await
             .unwrap();
         let resp: Value =
@@ -2087,12 +2085,12 @@ mod tests {
             tmp.path(),
         )
         .unwrap();
+        assert_eq!(servers["local-stdio"].command.as_deref(), Some("npx"));
         assert_eq!(
-            servers["local-stdio"].command.as_deref(),
-            Some("npx")
-        );
-        assert_eq!(
-            servers["local-stdio"].env.get("NODE_ENV").map(|s| s.as_str()),
+            servers["local-stdio"]
+                .env
+                .get("NODE_ENV")
+                .map(|s| s.as_str()),
             Some("production")
         );
     }
@@ -2126,7 +2124,9 @@ mod tests {
         let repo = tmp.path().join("repo");
         fs::create_dir_all(repo.join(".freehand").join("commands")).unwrap();
         fs::write(
-            repo.join(".freehand").join("commands").join("deploy-check.md"),
+            repo.join(".freehand")
+                .join("commands")
+                .join("deploy-check.md"),
             "---\ndescription: Check deploy readiness\n---\nVerify release target: $ARGUMENTS",
         )
         .unwrap();
@@ -2205,7 +2205,10 @@ mod tests {
             "crates/freehand-core/src/agent.rs".to_string(),
         ];
         let matched = fuzzy_match_files(&files, "acp", 5);
-        assert_eq!(matched.first().map(|s| s.as_str()), Some("crates/freehand-cli/src/acp.rs"));
+        assert_eq!(
+            matched.first().map(|s| s.as_str()),
+            Some("crates/freehand-cli/src/acp.rs")
+        );
     }
 
     #[test]
@@ -2237,7 +2240,13 @@ mod tests {
             "--default",
         ])
         .unwrap();
-        assert!(matches!(c.command, Some(Commands::Login { make_default: true, .. })));
+        assert!(matches!(
+            c.command,
+            Some(Commands::Login {
+                make_default: true,
+                ..
+            })
+        ));
 
         // MCP add with `-- CMD ARGS...`
         let c = Cli::try_parse_from([
@@ -2256,24 +2265,47 @@ mod tests {
         .unwrap();
         match c.command {
             Some(Commands::Mcp {
-                action: Some(McpSubcommand::Add { name, argv, persistent, .. }),
+                action:
+                    Some(McpSubcommand::Add {
+                        name,
+                        argv,
+                        persistent,
+                        ..
+                    }),
             }) => {
                 assert_eq!(name, "mem");
                 assert!(persistent);
-                assert_eq!(argv, vec!["npx", "-y", "@modelcontextprotocol/server-memory"]);
+                assert_eq!(
+                    argv,
+                    vec!["npx", "-y", "@modelcontextprotocol/server-memory"]
+                );
             }
             other => panic!("unexpected: {other:?}"),
         }
 
         // Web --background & hidden --daemon
-        assert!(Cli::try_parse_from(["freehand", "web", "--background", "--json", "--no-open"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["freehand", "web", "--background", "--json", "--no-open"]).is_ok()
+        );
         assert!(Cli::try_parse_from(["freehand", "web", "--daemon", "--port", "0"]).is_ok());
 
         // Sessions, trace, models --sync, stats, gc, check, doctor, acp, skills
-        assert!(Cli::try_parse_from(["freehand", "sessions", "export", "abc", "--html", "-o", "out.html"]).is_ok());
-        assert!(Cli::try_parse_from(["freehand", "trace", "--request", "1", "-o", "req.json"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "freehand", "sessions", "export", "abc", "--html", "-o", "out.html"
+        ])
+        .is_ok());
+        assert!(
+            Cli::try_parse_from(["freehand", "trace", "--request", "1", "-o", "req.json"]).is_ok()
+        );
         assert!(Cli::try_parse_from(["freehand", "trace", "--verify"]).is_ok());
-        assert!(Cli::try_parse_from(["freehand", "models", "--sync", "--catalog-url", "https://models.dev/api.json"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "freehand",
+            "models",
+            "--sync",
+            "--catalog-url",
+            "https://models.dev/api.json"
+        ])
+        .is_ok());
         assert!(Cli::try_parse_from(["freehand", "stats", "--days", "14", "--by-model"]).is_ok());
         assert!(Cli::try_parse_from(["freehand", "gc", "--days", "30", "--dry-run"]).is_ok());
         assert!(Cli::try_parse_from(["freehand", "check", "openai", "--effort", "low"]).is_ok());
@@ -2353,7 +2385,9 @@ mod tests {
                     } else {
                         // Slow response for cancellation test
                         let _ = sock
-                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n")
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n",
+                            )
                             .await;
                         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
                     }
@@ -2396,7 +2430,10 @@ mod tests {
             .unwrap();
         let new_resp: Value =
             serde_json::from_str(&client_lines.next_line().await.unwrap().unwrap()).unwrap();
-        let sid = new_resp["result"]["sessionId"].as_str().unwrap().to_string();
+        let sid = new_resp["result"]["sessionId"]
+            .as_str()
+            .unwrap()
+            .to_string();
 
         // Run prompt #1 and collect streaming session/update notifications until id=10 completes
         let prompt_req = json!({

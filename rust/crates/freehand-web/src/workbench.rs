@@ -295,7 +295,12 @@ fn connection_label(conn_cfg: &Map<String, Value>) -> String {
         .and_then(|v| v.as_str())
         .unwrap_or("");
     for svc in SERVICES {
-        if svc.provider == prov && svc.api_base.trim_end_matches('/').eq_ignore_ascii_case(base) {
+        if svc.provider == prov
+            && svc
+                .api_base
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(base)
+        {
             if svc.api_key_env.unwrap_or("") == env {
                 return svc.name.to_string();
             }
@@ -350,7 +355,8 @@ pub fn compute_connection_credential(conn_cfg: &Map<String, Value>) -> Value {
 
     let is_openai_official =
         prov == "openai-responses" && base.eq_ignore_ascii_case("https://api.openai.com/v1");
-    if (auth_mode == "chatgpt" || (auth_mode == "auto" && is_openai_official && explicit_env.is_none()))
+    if (auth_mode == "chatgpt"
+        || (auth_mode == "auto" && is_openai_official && explicit_env.is_none()))
         && store.active_account().is_some()
     {
         return json!({
@@ -524,7 +530,11 @@ fn validate_endpoint_url(raw: &str) -> Result<String, WorkbenchApiError> {
     if let Some(rest) = trimmed.strip_prefix("http://") {
         let host_port = rest.split('/').next().unwrap_or("");
         let host = if host_port.starts_with('[') {
-            host_port.split(']').next().unwrap_or("").trim_start_matches('[')
+            host_port
+                .split(']')
+                .next()
+                .unwrap_or("")
+                .trim_start_matches('[')
         } else {
             host_port.split(':').next().unwrap_or("")
         };
@@ -709,7 +719,9 @@ pub fn mutate_connection(body: &Value) -> Result<Value, WorkbenchApiError> {
                 }
                 let mut store = AuthStore::load();
                 if let Some(secret) = key {
-                    store.api_keys.insert(env_name.to_string(), secret.to_string());
+                    store
+                        .api_keys
+                        .insert(env_name.to_string(), secret.to_string());
                 } else {
                     store.api_keys.remove(env_name);
                 }
@@ -865,7 +877,15 @@ fn live_models_cache() -> &'static Mutex<HashMap<String, (Instant, Vec<String>)>
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn merge_discovered_models_into_disk_cache(entries: &[(String, Option<String>, Option<u64>, Option<String>, Option<Value>)]) {
+fn merge_discovered_models_into_disk_cache(
+    entries: &[(
+        String,
+        Option<String>,
+        Option<u64>,
+        Option<String>,
+        Option<Value>,
+    )],
+) {
     if entries.is_empty() {
         return;
     }
@@ -907,10 +927,7 @@ fn merge_discovered_models_into_disk_cache(entries: &[(String, Option<String>, O
             models_map.insert(slug.clone(), Value::Object(entry_obj));
         }
     }
-    root.insert(
-        "fetched".into(),
-        json!(freehand_core::session::now_unix()),
-    );
+    root.insert("fetched".into(), json!(freehand_core::session::now_unix()));
     if let Ok(bytes) = serde_json::to_vec_pretty(&doc) {
         let _ = write_atomic_0600(&cache_path, &bytes);
     }
@@ -934,7 +951,8 @@ fn cached_openai_models_from_disk() -> Vec<String> {
                 .get("visibility")
                 .and_then(|v| v.as_str())
                 .unwrap_or("list");
-            if vis != "list" || slug.is_empty() || slug.contains('/') || slug.starts_with("claude") {
+            if vis != "list" || slug.is_empty() || slug.contains('/') || slug.starts_with("claude")
+            {
                 return None;
             }
             Some(slug.clone())
@@ -950,7 +968,11 @@ async fn try_fetch_live_models(cfg: &SessionConfig) -> Option<Vec<String>> {
     }
 
     let target_cfg = if let Some(gw) = cfg.extra.get("gateway").and_then(|g| g.as_object()) {
-        let gw_base = gw.get("api_base").and_then(|v| v.as_str())?.trim().to_string();
+        let gw_base = gw
+            .get("api_base")
+            .and_then(|v| v.as_str())?
+            .trim()
+            .to_string();
         if gw_base.is_empty() {
             return None;
         }
@@ -975,9 +997,8 @@ async fn try_fetch_live_models(cfg: &SessionConfig) -> Option<Vec<String>> {
     let resolved = resolve_credential(&target_cfg).await.ok();
     let token = resolved.as_ref().map(|c| c.token.as_str()).unwrap_or("");
 
-    let can_fetch = !token.is_empty()
-        || target_cfg.provider == "openai-chat"
-        || target_cfg.auth == "none";
+    let can_fetch =
+        !token.is_empty() || target_cfg.provider == "openai-chat" || target_cfg.auth == "none";
     if !can_fetch {
         return None;
     }
@@ -1399,7 +1420,10 @@ pub fn get_project_scripts(project: Option<&str>) -> Value {
     })
 }
 
-pub fn save_project_scripts(project: &str, raw_items: Option<&Value>) -> Result<Value, WorkbenchApiError> {
+pub fn save_project_scripts(
+    project: &str,
+    raw_items: Option<&Value>,
+) -> Result<Value, WorkbenchApiError> {
     if project.trim().is_empty() {
         return Err(WorkbenchApiError::conflict(
             "Project scripts belong to a project; this conversation has none.",
@@ -1485,10 +1509,7 @@ pub fn list_user_skills() -> Value {
             let Ok(md_meta) = fs::symlink_metadata(&skill_md) else {
                 continue;
             };
-            if md_meta.file_type().is_symlink()
-                || !md_meta.is_file()
-                || md_meta.len() > 1_000_000
-            {
+            if md_meta.file_type().is_symlink() || !md_meta.is_file() || md_meta.len() > 1_000_000 {
                 continue;
             }
             if let Ok(text) = fs::read_to_string(&skill_md) {
@@ -1542,7 +1563,11 @@ pub fn mutate_user_skill(body: &Value) -> Result<Value, WorkbenchApiError> {
         }
     }
 
-    if body.get("remove").and_then(|v| v.as_bool()).unwrap_or(false) {
+    if body
+        .get("remove")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+    {
         if body.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
             return Err(WorkbenchApiError::bad_request("Confirm removal."));
         }
@@ -2074,8 +2099,14 @@ pub fn list_directory_items(base_root: &Path, sub_path: &str) -> anyhow::Result<
     }
 
     items.sort_by(|a, b| {
-        let da = a.get("directory").and_then(|d| d.as_bool()).unwrap_or(false);
-        let db = b.get("directory").and_then(|d| d.as_bool()).unwrap_or(false);
+        let da = a
+            .get("directory")
+            .and_then(|d| d.as_bool())
+            .unwrap_or(false);
+        let db = b
+            .get("directory")
+            .and_then(|d| d.as_bool())
+            .unwrap_or(false);
         let na = a.get("name").and_then(|n| n.as_str()).unwrap_or("");
         let nb = b.get("name").and_then(|n| n.as_str()).unwrap_or("");
         db.cmp(&da)
@@ -2099,7 +2130,13 @@ pub fn list_directory_items(base_root: &Path, sub_path: &str) -> anyhow::Result<
 pub fn search_project_files(cwd: &Path, query: &str) -> Vec<String> {
     let q_lower = query.to_lowercase();
     if let Ok(out) = StdCommand::new("git")
-        .args(["ls-files", "-z", "--cached", "--others", "--exclude-standard"])
+        .args([
+            "ls-files",
+            "-z",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+        ])
         .current_dir(cwd)
         .output()
     {
@@ -2107,7 +2144,9 @@ pub fn search_project_files(cwd: &Path, query: &str) -> Vec<String> {
             let text = String::from_utf8_lossy(&out.stdout);
             let mut hits: Vec<String> = text
                 .split('\0')
-                .filter(|l| !l.is_empty() && (q_lower.is_empty() || l.to_lowercase().contains(&q_lower)))
+                .filter(|l| {
+                    !l.is_empty() && (q_lower.is_empty() || l.to_lowercase().contains(&q_lower))
+                })
                 .take(5000)
                 .map(|s| s.to_string())
                 .collect();
@@ -2172,10 +2211,13 @@ fn git_default_branch(root: &Path, remote: &str) -> String {
             }
         }
     }
-    let branches: HashSet<String> = run_git_str(root, &["for-each-ref", "--format=%(refname:short)", "refs/heads"])
-        .lines()
-        .map(|s| s.trim().to_string())
-        .collect();
+    let branches: HashSet<String> = run_git_str(
+        root,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    )
+    .lines()
+    .map(|s| s.trim().to_string())
+    .collect();
     for candidate in ["main", "master", "trunk"] {
         if branches.contains(candidate) {
             return candidate.to_string();
@@ -2195,7 +2237,10 @@ fn git_main_worktree(root: &Path) -> PathBuf {
 }
 
 fn remote_web_url(remote_url: &str) -> Option<String> {
-    let u = remote_url.trim().trim_end_matches('/').trim_end_matches(".git");
+    let u = remote_url
+        .trim()
+        .trim_end_matches('/')
+        .trim_end_matches(".git");
     if let Some(rest) = u.strip_prefix("https://") {
         let clean = rest.split('@').next_back().unwrap_or(rest);
         if clean.contains('/') {
@@ -2271,8 +2316,14 @@ pub fn git_summary_json(cwd: &Path) -> Value {
             ],
         );
         let mut parts = lr.split_whitespace();
-        let a = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-        let b = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+        let a = parts
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let b = parts
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
         (a, b)
     } else if !branch.is_empty() {
         let cnt = run_git_str(&root, &["rev-list", "--count", "HEAD"])
@@ -2379,11 +2430,14 @@ pub fn git_detailed_json(cwd: &Path) -> Value {
         });
     };
     let branch = git_branch_for_dir(&root);
-    let branches: Vec<String> = run_git_str(&root, &["for-each-ref", "--format=%(refname:short)", "refs/heads"])
-        .lines()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let branches: Vec<String> = run_git_str(
+        &root,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    )
+    .lines()
+    .map(|s| s.trim().to_string())
+    .filter(|s| !s.is_empty())
+    .collect();
     let status_out = run_git_str(&root, &["status", "--porcelain"]);
     let mut files = Vec::new();
     for line in status_out.lines() {
@@ -2454,8 +2508,14 @@ pub fn git_detailed_json(cwd: &Path) -> Value {
             ],
         );
         let mut parts = lr.split_whitespace();
-        let a = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-        let b = parts.next().and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+        let a = parts
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
+        let b = parts
+            .next()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(0);
         (a, b)
     } else {
         (0, 0)
@@ -2478,7 +2538,8 @@ pub fn git_detailed_json(cwd: &Path) -> Value {
 }
 
 pub fn git_commit_patch_json(cwd: &Path, commit: &str) -> Result<Value, WorkbenchApiError> {
-    let valid_sha = (4..=64).contains(&commit.len()) && commit.chars().all(|c| c.is_ascii_hexdigit());
+    let valid_sha =
+        (4..=64).contains(&commit.len()) && commit.chars().all(|c| c.is_ascii_hexdigit());
     if !valid_sha {
         return Err(WorkbenchApiError::bad_request("Invalid commit ID."));
     }
@@ -2487,7 +2548,14 @@ pub fn git_commit_patch_json(cwd: &Path, commit: &str) -> Result<Value, Workbenc
     };
     let mut patch = run_git_checked(
         &root,
-        &["show", "--no-ext-diff", "--no-textconv", "--no-color", commit, "--"],
+        &[
+            "show",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--no-color",
+            commit,
+            "--",
+        ],
     )
     .map_err(|e| WorkbenchApiError::conflict(e.to_string()))?;
     let mut cut = false;
@@ -2514,7 +2582,14 @@ pub fn git_diff_file_json(cwd: &Path, path: &str, staged: bool, untracked: bool)
     } else if staged {
         run_git_str(
             &root,
-            &["diff", "--no-ext-diff", "--no-color", "--cached", "--", path],
+            &[
+                "diff",
+                "--no-ext-diff",
+                "--no-color",
+                "--cached",
+                "--",
+                path,
+            ],
         )
     } else {
         run_git_str(&root, &["diff", "--no-ext-diff", "--no-color", "--", path])
@@ -2743,7 +2818,8 @@ pub fn execute_git_action(cwd: &Path, body: &Value) -> anyhow::Result<Value> {
                 .ok_or_else(|| anyhow::anyhow!("Write a commit message."))?;
             run_git_checked(&root, &["add", "--all"])?;
             let mut out = run_git_checked(&root, &["commit", "-m", msg])?;
-            let push_out = push_current_branch(&root, body.get("upstream").and_then(|v| v.as_str()))?;
+            let push_out =
+                push_current_branch(&root, body.get("upstream").and_then(|v| v.as_str()))?;
             out.push_str(&push_out);
             Ok(json!({ "output": out }))
         }
@@ -2882,12 +2958,19 @@ pub fn execute_git_action(cwd: &Path, body: &Value) -> anyhow::Result<Value> {
                 anyhow::bail!("Create a feature branch first before opening a pull request.");
             }
             let ahead = summary.get("ahead").and_then(|v| v.as_u64()).unwrap_or(0);
-            let upstream = summary.get("upstream").and_then(|v| v.as_str()).unwrap_or("");
+            let upstream = summary
+                .get("upstream")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
             if upstream.is_empty() || ahead > 0 {
                 let _ = push_current_branch(&root, None)?;
             }
 
-            let title = body.get("title").and_then(|t| t.as_str()).unwrap_or("").trim();
+            let title = body
+                .get("title")
+                .and_then(|t| t.as_str())
+                .unwrap_or("")
+                .trim();
             let pr_body = body.get("body").and_then(|b| b.as_str()).unwrap_or("");
             if has_executable_in_path("gh") {
                 let mut gh_cmd = StdCommand::new("gh");
@@ -2948,7 +3031,8 @@ pub fn execute_git_action(cwd: &Path, body: &Value) -> anyhow::Result<Value> {
             if branch.is_empty() {
                 anyhow::bail!("The worktree is not on a branch.");
             }
-            let dirty_wt = run_git_str(&root, &["status", "--porcelain=v1", "--untracked-files=no"]);
+            let dirty_wt =
+                run_git_str(&root, &["status", "--porcelain=v1", "--untracked-files=no"]);
             if !dirty_wt.trim().is_empty() {
                 anyhow::bail!("Commit the worktree's changes first: only commits are merged.");
             }
@@ -2959,8 +3043,10 @@ pub fn execute_git_action(cwd: &Path, body: &Value) -> anyhow::Result<Value> {
             if target_br == branch {
                 anyhow::bail!("The main folder already has this branch checked out.");
             }
-            let dirty_main =
-                run_git_str(&main_wt, &["status", "--porcelain=v1", "--untracked-files=no"]);
+            let dirty_main = run_git_str(
+                &main_wt,
+                &["status", "--porcelain=v1", "--untracked-files=no"],
+            );
             if !dirty_main.trim().is_empty() {
                 anyhow::bail!(
                     "The main folder ({}) has uncommitted changes. Commit or stash them first.",
@@ -3014,7 +3100,12 @@ fn run_git_checked(cwd: &Path, args: &[&str]) -> anyhow::Result<String> {
     }
     let out = cmd
         .env("GIT_TERMINAL_PROMPT", "0")
-        .args(["-c", "credential.interactive=false", "-c", "commit.gpgsign=false"])
+        .args([
+            "-c",
+            "credential.interactive=false",
+            "-c",
+            "commit.gpgsign=false",
+        ])
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::null())

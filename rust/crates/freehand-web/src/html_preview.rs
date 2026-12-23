@@ -187,7 +187,10 @@ fn preview_response(status: StatusCode, content_type: &'static str, body: Vec<u8
     let h = resp.headers_mut();
     h.insert("Content-Type", HeaderValue::from_static(content_type));
     h.insert("Cache-Control", HeaderValue::from_static("no-store"));
-    h.insert("X-Content-Type-Options", HeaderValue::from_static("nosniff"));
+    h.insert(
+        "X-Content-Type-Options",
+        HeaderValue::from_static("nosniff"),
+    );
     h.insert("Referrer-Policy", HeaderValue::from_static("no-referrer"));
     h.insert("Access-Control-Allow-Origin", HeaderValue::from_static("*"));
     h.insert(

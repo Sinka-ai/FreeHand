@@ -522,7 +522,11 @@ impl SnapshotManager {
 
     fn blob_oid(&self, shadow: &Path, commit: &str, rel_path: &str) -> Option<String> {
         let spec = format!("{commit}:{rel_path}");
-        let out = self.git_cmd(shadow).args(["rev-parse", &spec]).output().ok()?;
+        let out = self
+            .git_cmd(shadow)
+            .args(["rev-parse", &spec])
+            .output()
+            .ok()?;
         if out.status.success() {
             Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
         } else {
@@ -624,9 +628,7 @@ impl SnapshotManager {
             let now_blob = self.read_blob(&shadow, &now_commit, &step.path);
             let target_blob = match &step.target {
                 PlannedTarget::Absent => None,
-                PlannedTarget::Commit { commit, .. } => {
-                    self.read_blob(&shadow, commit, &step.path)
-                }
+                PlannedTarget::Commit { commit, .. } => self.read_blob(&shadow, commit, &step.path),
                 PlannedTarget::Merged(bytes) => Some(bytes.clone()),
             };
 
@@ -883,7 +885,13 @@ impl SnapshotManager {
             let end_c = entry.end.as_deref().unwrap_or(&now_commit);
             let diff_out = String::from_utf8_lossy(&self.run_git(
                 shadow,
-                &["diff", "--name-status", "--no-renames", &entry.commit, end_c],
+                &[
+                    "diff",
+                    "--name-status",
+                    "--no-renames",
+                    &entry.commit,
+                    end_c,
+                ],
             )?)
             .to_string();
             for line in diff_out.lines() {
