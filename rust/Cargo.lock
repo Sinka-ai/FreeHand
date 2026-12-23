@@ -1485,7 +1485,7 @@ dependencies = [
 
 [[package]]
 name = "freehand-cli"
-version = "0.1.6"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -1515,7 +1515,7 @@ dependencies = [
 
 [[package]]
 name = "freehand-core"
-version = "0.1.6"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1543,7 +1543,7 @@ dependencies = [
 
 [[package]]
 name = "freehand-desktop"
-version = "0.1.6"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -1563,7 +1563,7 @@ dependencies = [
 
 [[package]]
 name = "freehand-web"
-version = "0.1.6"
+version = "0.0.1"
 dependencies = [
  "anyhow",
  "async-stream",
