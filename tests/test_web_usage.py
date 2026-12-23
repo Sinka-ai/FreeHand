@@ -61,6 +61,7 @@ def test_usage_page_shows_tokens_on_a_plan_with_no_dollar_amount(client, chrome_
 
 
 def test_usage_page_leads_with_the_total_and_shows_each_models_share(client, chrome_page):
+    chrome_page.call("Emulation.setLocaleOverride", {"locale": "en_US"})
     sid = wb.create(client)
     start(chrome_page, client, sid)
     chrome_page.set_viewport(1280, 1150)
@@ -133,6 +134,7 @@ def test_sidebar_plan_ring_tracks_active_service_and_shortest_window(client, chr
 
 
 def test_usage_page_opens_on_the_service_in_use_and_keeps_a_plan_apart_from_money_spent(client, chrome_page):
+    chrome_page.call("Emulation.setLocaleOverride", {"locale": "en_US"})
     sid = wb.create(client)
     start(chrome_page, client, sid)
     mine = chrome_page.eval("view.state.service")
