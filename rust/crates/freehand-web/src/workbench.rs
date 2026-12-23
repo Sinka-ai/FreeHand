@@ -325,11 +325,13 @@ pub fn compute_connection_credential(conn_cfg: &Map<String, Value>) -> Value {
 
     let store = AuthStore::load();
     let profile = credential_profile(conn_cfg);
-    if store.chatgpt_account_for(&profile).is_some() {
+    let signed_in = store.chatgpt_account_for(&profile).is_some();
+    // A gateway can supply a key for auto mode, but cannot satisfy an explicit ChatGPT sign-in.
+    if signed_in || auth_mode == "chatgpt" {
         return json!({
-            "source": "sign-in",
+            "source": if signed_in { "sign-in" } else { "" },
             "variable": "",
-            "ready": true,
+            "ready": signed_in,
             "saved": false,
         });
     }
@@ -352,9 +354,7 @@ pub fn compute_connection_credential(conn_cfg: &Map<String, Value>) -> Value {
         "environment"
     } else if in_saved {
         "saved"
-    } else if !matches!(auth_mode, "chatgpt" | "google")
-        && freehand_core::auth::local_endpoint(&profile.api_base)
-    {
+    } else if auth_mode != "google" && freehand_core::auth::local_endpoint(&profile.api_base) {
         "none"
     } else {
         ""

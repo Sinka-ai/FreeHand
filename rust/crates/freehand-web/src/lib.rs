@@ -1520,6 +1520,26 @@ for line in sys.stdin:
     }
 
     #[tokio::test]
+    async fn explicit_chatgpt_does_not_fall_back_to_a_gateway_key() {
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("FREEHAND_HOME", tmp.path());
+        // Use an already populated test variable without needing any real provider credentials.
+        let mut profile = json!({
+            "auth": "chatgpt",
+            "gateway": {"api_base": "https://example.invalid/v1", "api_key_env": "FREEHAND_HOME"},
+        });
+        let status = workbench::compute_connection_credential(profile.as_object().unwrap());
+        assert_eq!(status["ready"], false);
+        assert_eq!(status["variable"], "");
+
+        profile["auth"] = json!("auto");
+        let status = workbench::compute_connection_credential(profile.as_object().unwrap());
+        assert_eq!(status["ready"], true);
+        assert_eq!(status["source"], "environment");
+    }
+
+    #[tokio::test]
     async fn test_python_sessions_models_scope_and_live_discovery() {
         let _guard = env_lock().lock().await;
         let tmp = tempfile::tempdir().unwrap();
