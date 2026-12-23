@@ -1213,4 +1213,136 @@ for raw in sys.stdin:
         assert!(!fh_home.join("trace").join("deleted-session-99").exists());
         assert!(!fh_home.join("trash").join(&s2_id).exists());
     }
+
+    #[tokio::test]
+    async fn test_python_config_and_session_interoperability() {
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let fh_home = tmp.path().join("py_home");
+        fs::create_dir_all(fh_home.join("sessions")).unwrap();
+        std::env::set_var("FREEHAND_HOME", &fh_home);
+
+        let proj_dir = tmp.path().join("my_project");
+        fs::create_dir_all(&proj_dir).unwrap();
+        let proj_canon = fs::canonicalize(&proj_dir).unwrap();
+        let proj_str = proj_canon.to_string_lossy().to_string();
+
+        // 1. Python-written ~/.freehand/config.json with string "trusted" in projects & connections
+        fs::write(
+            fh_home.join("config.json"),
+            serde_json::to_string_pretty(&json!({
+                "projects": { proj_str.clone(): "trusted" },
+                "reasoning_effort": "max",
+                "model": "gpt-6.3-astra",
+                "connections": {
+                    "current": {
+                        "name": "OpenAI",
+                        "config": { "reasoning_effort": "max", "model": "gpt-6.3-astra" }
+                    },
+                    "0f3dc9c7fb08": {
+                        "name": "GigaLegal",
+                        "config": {
+                            "provider": "openai-chat",
+                            "auth": "api_key",
+                            "api_base": "https://routerai.ru/v1",
+                            "api_key_env": "FREEHAND_CONNECTION_0F3DC9C7FB08_API_KEY"
+                        }
+                    }
+                },
+                "active_connection": "current"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let ucfg = crate::config::UserConfig::load();
+        assert_eq!(ucfg.is_project_trusted(&proj_canon), Some(true));
+        assert_eq!(ucfg.model.as_deref(), Some("gpt-6.3-astra"));
+        assert_eq!(ucfg.reasoning_effort.as_deref(), Some("max"));
+        assert_eq!(ucfg.connections.len(), 2);
+
+        let md = crate::config::lookup_model_metadata("gpt-6.3-astra");
+        assert!(md.efforts.contains(&"max".to_string()));
+
+        // 2. Python-written session with ISO-8601 `created`, `max_turns: null`, `model_calls`, and `tool_call`/`tool_result`
+        let sid = "20261217-112741-py0001";
+        let sdir = fh_home.join("sessions").join(sid);
+        fs::create_dir_all(sdir.join("log").join("outputs")).unwrap();
+        fs::create_dir_all(sdir.join(".state")).unwrap();
+
+        fs::write(
+            sdir.join("session.json"),
+            serde_json::to_string_pretty(&json!({
+                "id": sid,
+                "cwd": proj_str,
+                "project": proj_str,
+                "created": "2026-12-17T11:27:41+0300",
+                "interactive": true,
+                "title": "Python conversation"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        fs::write(
+            sdir.join("config.json"),
+            serde_json::to_string_pretty(&json!({
+                "provider": "openai-responses",
+                "model": "gpt-6.3-astra",
+                "api_base": "https://api.openai.com/v1",
+                "auth": "auto",
+                "workdir": proj_str,
+                "reasoning_effort": "max",
+                "max_turns": null,
+                "retry_budget_s": null,
+                "gateway": null,
+                "connection_id": "current"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        fs::write(
+            sdir.join(".state").join("meta.json"),
+            serde_json::to_string_pretty(&json!({
+                "model_calls": 4,
+                "bash_calls": 2,
+                "last_context_tokens": 18500
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let out_file = sdir.join("log").join("outputs").join("t001_c1.txt");
+        fs::write(&out_file, "$ ls -la\nREADME.md\nCargo.toml\n").unwrap();
+        fs::write(
+            sdir.join("log").join("journal.jsonl"),
+            format!(
+                "{}\n{}\n{}\n{}\n",
+                json!({"ts": 1765960061.0, "turn": 1, "kind": "user", "text": "<context>cwd</context>Show files"}),
+                json!({"ts": 1765960062.0, "turn": 1, "kind": "tool_call", "tool": "bash", "args": "{\"command\":\"ls -la\"}"}),
+                json!({"ts": 1765960062.4, "turn": 1, "kind": "tool_result", "tool": "bash", "exit_code": 0, "killed": false, "duration_s": 0.4, "output": out_file.to_string_lossy()}),
+                json!({"ts": 1765960063.0, "turn": 1, "kind": "assistant", "text": "Found README.md and Cargo.toml."})
+            ),
+        )
+        .unwrap();
+
+        let all = crate::session::list_all_sessions();
+        assert_eq!(all.len(), 1);
+        let loaded = &all[0];
+        assert_eq!(loaded.id, sid);
+        assert!(loaded.record.created > 1_700_000_000.0);
+        assert_eq!(loaded.config.model, "gpt-6.3-astra");
+        assert_eq!(loaded.config.reasoning_effort, "max");
+        assert_eq!(loaded.config.max_turns, 500);
+        assert_eq!(loaded.meta.turn, 4);
+        assert_eq!(loaded.meta.commands_run, 2);
+
+        let hist = loaded.read_journal_history();
+        assert_eq!(hist.len(), 3);
+        assert_eq!(hist[0]["text"], "Show files");
+        assert_eq!(hist[1]["type"], "tool");
+        assert_eq!(hist[1]["args"]["command"], "ls -la");
+        assert_eq!(hist[1]["output"], "README.md\nCargo.toml\n");
+    }
 }

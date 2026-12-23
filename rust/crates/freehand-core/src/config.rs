@@ -9,6 +9,24 @@ use std::sync::OnceLock;
 pub const EMBEDDED_MODEL_METADATA: &str =
     include_str!("../../../../src/freehand/model-metadata.json");
 pub const EMBEDDED_MODEL_ICONS: &str = include_str!("../../../../src/freehand/model-icons.json");
+pub const DEFAULT_EFFORTS: &[&str] = &["low", "medium", "high", "xhigh", "max"];
+pub const CONNECTION_CONFIG_KEYS: &[&str] = &[
+    "provider",
+    "model",
+    "api_base",
+    "api_key_env",
+    "auth",
+    "reasoning_effort",
+    "context_window",
+    "max_output_tokens",
+    "pricing_per_token",
+    "compaction",
+    "gateway",
+    "model_defaults",
+    "model_options",
+    "service_tier",
+    "request_extra",
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TokenPricing {
@@ -47,7 +65,7 @@ pub struct UserConfig {
     #[serde(default)]
     pub connections: BTreeMap<String, Value>,
     #[serde(default)]
-    pub projects: BTreeMap<String, bool>,
+    pub projects: BTreeMap<String, Value>,
     #[serde(default)]
     pub mcp_servers: BTreeMap<String, Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -58,44 +76,66 @@ pub struct UserConfig {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionConfig {
+    #[serde(default = "default_provider", deserialize_with = "de_provider")]
     pub provider: String,
+    #[serde(default = "default_model", deserialize_with = "de_model")]
     pub model: String,
+    #[serde(default = "default_api_base", deserialize_with = "de_api_base")]
     pub api_base: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
-    #[serde(default = "default_auth")]
+    #[serde(default = "default_auth", deserialize_with = "de_auth")]
     pub auth: String,
+    #[serde(default = "default_workdir", deserialize_with = "de_workdir")]
     pub workdir: String,
-    #[serde(default = "default_effort")]
+    #[serde(default = "default_effort", deserialize_with = "de_effort")]
     pub reasoning_effort: String,
-    #[serde(default = "default_bash_timeout")]
+    #[serde(default = "default_bash_timeout", deserialize_with = "de_bash_timeout")]
     pub bash_timeout_s: u64,
-    #[serde(default = "default_tool_output_max")]
+    #[serde(
+        default = "default_tool_output_max",
+        deserialize_with = "de_tool_output_max"
+    )]
     pub tool_output_max_chars: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u64>,
-    #[serde(default = "default_true")]
+    #[serde(default = "default_true", deserialize_with = "de_bool_true")]
     pub status_line: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_bool_false")]
     pub progress_updates: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_bool_false")]
     pub interactive: bool,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "de_bool_false")]
     pub web: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing_per_token: Option<TokenPricing>,
-    #[serde(default = "default_max_turns")]
+    #[serde(default = "default_max_turns", deserialize_with = "de_max_turns")]
     pub max_turns: u64,
     #[serde(flatten)]
     pub extra: Map<String, Value>,
 }
 
+fn default_provider() -> String {
+    "openai-responses".to_string()
+}
+fn default_model() -> String {
+    "gpt-6.1-sol".to_string()
+}
+fn default_api_base() -> String {
+    "https://api.openai.com/v1".to_string()
+}
 fn default_auth() -> String {
     "auto".to_string()
+}
+fn default_workdir() -> String {
+    std::env::current_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .to_string_lossy()
+        .to_string()
 }
 fn default_effort() -> String {
     "high".to_string()
@@ -111,6 +151,54 @@ fn default_true() -> bool {
 }
 fn default_max_turns() -> u64 {
     500
+}
+
+fn de_provider<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(default_provider))
+}
+fn de_model<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(default_model))
+}
+fn de_api_base<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(default_api_base))
+}
+fn de_auth<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(default_auth))
+}
+fn de_workdir<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(default_workdir))
+}
+fn de_effort<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(default_effort))
+}
+fn de_bash_timeout<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u64, D::Error> {
+    Ok(Option::<u64>::deserialize(d)?.unwrap_or_else(default_bash_timeout))
+}
+fn de_tool_output_max<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<usize, D::Error> {
+    Ok(Option::<usize>::deserialize(d)?.unwrap_or_else(default_tool_output_max))
+}
+fn de_bool_true<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or(true))
+}
+fn de_bool_false<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<bool, D::Error> {
+    Ok(Option::<bool>::deserialize(d)?.unwrap_or(false))
+}
+fn de_max_turns<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<u64, D::Error> {
+    Ok(Option::<u64>::deserialize(d)?.unwrap_or_else(default_max_turns))
 }
 
 impl Default for SessionConfig {
@@ -375,16 +463,32 @@ impl UserConfig {
         write_atomic_0600(&Self::path(), &bytes)
     }
 
+    pub fn project_value_is_trusted(v: &Value) -> Option<bool> {
+        match v {
+            Value::Bool(b) => Some(*b),
+            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+                "trusted" | "true" | "1" | "yes" => Some(true),
+                "untrusted" | "false" | "0" | "no" => Some(false),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
     pub fn is_project_trusted(&self, cwd: &Path) -> Option<bool> {
         let canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
         let key = canon.to_string_lossy().to_string();
         if let Some(v) = self.projects.get(&key) {
-            return Some(*v);
+            if let Some(b) = Self::project_value_is_trusted(v) {
+                return Some(b);
+            }
         }
         if let Some(root) = find_git_root(&canon) {
             let rkey = root.to_string_lossy().to_string();
             if let Some(v) = self.projects.get(&rkey) {
-                return Some(*v);
+                if let Some(b) = Self::project_value_is_trusted(v) {
+                    return Some(b);
+                }
             }
         }
         None
@@ -393,9 +497,76 @@ impl UserConfig {
     pub fn set_project_trust(&mut self, cwd: &Path, trusted: bool) -> Result<()> {
         let canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
         let target = find_git_root(&canon).unwrap_or(canon);
-        self.projects
-            .insert(target.to_string_lossy().to_string(), trusted);
+        let label = if trusted { "trusted" } else { "untrusted" };
+        self.projects.insert(
+            target.to_string_lossy().to_string(),
+            Value::String(label.to_string()),
+        );
         self.save()
+    }
+
+    /// Merges the active connection profile (`connections[active_connection].config`) with
+    /// top-level `UserConfig` fields without clobbering profile fields when top-level fields are omitted.
+    pub fn effective_connection_config(&self) -> (String, Map<String, Value>) {
+        let active_cid = self
+            .active_connection
+            .as_ref()
+            .filter(|cid| self.connections.contains_key(*cid))
+            .cloned()
+            .unwrap_or_else(|| "current".to_string());
+
+        let mut merged = self
+            .connections
+            .get(&active_cid)
+            .and_then(|p| p.get("config"))
+            .and_then(|c| c.as_object())
+            .cloned()
+            .unwrap_or_default();
+
+        if let Some(ref p) = self.provider {
+            if !p.trim().is_empty() {
+                merged.insert("provider".into(), Value::String(p.clone()));
+            }
+        }
+        if let Some(ref m) = self.model {
+            if !m.trim().is_empty() {
+                merged.insert("model".into(), Value::String(m.clone()));
+            }
+        }
+        if let Some(ref b) = self.api_base {
+            if !b.trim().is_empty() {
+                merged.insert("api_base".into(), Value::String(b.clone()));
+            }
+        }
+        if let Some(ref e) = self.api_key_env {
+            if !e.trim().is_empty() {
+                merged.insert("api_key_env".into(), Value::String(e.clone()));
+            }
+        }
+        if let Some(ref eff) = self.reasoning_effort {
+            if !eff.trim().is_empty() {
+                merged.insert("reasoning_effort".into(), Value::String(eff.clone()));
+            }
+        }
+        for &k in CONNECTION_CONFIG_KEYS {
+            if !merged.contains_key(k) {
+                if let Some(v) = self.extra.get(k) {
+                    if !v.is_null() {
+                        merged.insert(k.to_string(), v.clone());
+                    }
+                }
+            }
+        }
+        if !merged
+            .get("provider")
+            .and_then(|v| v.as_str())
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false)
+        {
+            merged.insert("provider".into(), Value::String("openai-responses".into()));
+        }
+
+        (active_cid, merged)
     }
 }
 
@@ -468,6 +639,7 @@ pub fn lookup_model_metadata(model: &str) -> ModelMetadata {
         });
 
     let mut efforts = Vec::new();
+    let mut found_efforts = false;
     for eff_source in [
         synced_cache.as_ref().and_then(|c| c.get("efforts")),
         root.get("efforts"),
@@ -482,17 +654,18 @@ pub fn lookup_model_metadata(model: &str) -> ModelMetadata {
                     .or_else(|| models.get(clean))
                     .and_then(|v| v.as_str())
                 {
+                    found_efforts = true;
                     efforts = s.split_whitespace().map(|x| x.to_string()).collect();
                     break;
                 }
             }
         }
-        if !efforts.is_empty() {
+        if found_efforts {
             break;
         }
     }
-    if efforts.is_empty() {
-        efforts = vec!["low".into(), "medium".into(), "high".into()];
+    if !found_efforts {
+        efforts = DEFAULT_EFFORTS.iter().map(|s| (*s).to_string()).collect();
     }
 
     ModelMetadata {

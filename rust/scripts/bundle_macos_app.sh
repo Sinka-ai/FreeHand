@@ -12,10 +12,8 @@ CLI_BIN="$RUST_ROOT/target/release/freehand"
 ICNS="$RUST_ROOT/crates/freehand-desktop/icons/icon.icns"
 APP_DIR="$RUST_ROOT/target/release/bundle/macos/Freehand.app"
 
-if [[ ! -f "$DESKTOP_BIN" || ! -f "$CLI_BIN" ]]; then
-  echo "Building release binaries (v$VERSION)..."
-  (cd "$RUST_ROOT" && cargo build --release --workspace)
-fi
+echo "Building release binaries (v$VERSION)..."
+(cd "$RUST_ROOT" && cargo build --release --workspace)
 
 rm -rf "$APP_DIR"
 mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"

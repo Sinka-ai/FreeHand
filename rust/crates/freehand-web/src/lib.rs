@@ -1416,4 +1416,225 @@ for line in sys.stdin:
         std::env::remove_var("OPENAI_API_KEY");
         RunningWebServer::shutdown_state(&srv.state);
     }
+
+    #[tokio::test]
+    async fn test_python_sessions_models_scope_and_live_discovery() {
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let fh_home = tmp.path().join("home_py_compat");
+        fs::create_dir_all(fh_home.join("sessions")).unwrap();
+        std::env::set_var("FREEHAND_HOME", &fh_home);
+
+        // Mock OpenAI-compatible /models server for secondary connection
+        let models_app = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(|| async {
+                axum::Json(json!({
+                    "data": [
+                        { "id": "router-model-alpha", "context_window": 200000 },
+                        { "id": "router-model-beta", "context_length": 128000 }
+                    ]
+                }))
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, models_app).await;
+        });
+
+        let work = tmp.path().join("proj");
+        fs::create_dir_all(&work).unwrap();
+        let work_canon = fs::canonicalize(&work).unwrap();
+        let work_str = work_canon.to_string_lossy().to_string();
+
+        // Write Python-style config.json with string trust & two connections
+        fs::write(
+            fh_home.join("config.json"),
+            serde_json::to_string_pretty(&json!({
+                "projects": { work_str.clone(): "trusted" },
+                "reasoning_effort": "max",
+                "model": "gpt-6.3-astra",
+                "connections": {
+                    "current": {
+                        "name": "OpenAI",
+                        "config": { "reasoning_effort": "max", "model": "gpt-6.3-astra" }
+                    },
+                    "gigalegal": {
+                        "name": "GigaLegal",
+                        "config": {
+                            "provider": "openai-chat",
+                            "auth": "none",
+                            "api_base": format!("http://127.0.0.1:{mock_port}/v1")
+                        }
+                    }
+                },
+                "active_connection": "current"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        // Write Python-style session directory
+        let sid = "20261218-163706-e101cf";
+        let sdir = fh_home.join("sessions").join(sid);
+        fs::create_dir_all(sdir.join("log").join("outputs")).unwrap();
+        fs::create_dir_all(sdir.join(".state")).unwrap();
+        fs::write(
+            sdir.join("session.json"),
+            serde_json::to_string_pretty(&json!({
+                "id": sid,
+                "cwd": work_str,
+                "project": work_str,
+                "created": "2026-12-18T16:37:06+0300",
+                "interactive": true,
+                "title": "Existing Python Chat"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            sdir.join("config.json"),
+            serde_json::to_string_pretty(&json!({
+                "provider": "openai-responses",
+                "model": "gpt-6.3-astra",
+                "api_base": "https://api.openai.com/v1",
+                "auth": "auto",
+                "workdir": work_str,
+                "reasoning_effort": "max",
+                "max_turns": null,
+                "connection_id": "current"
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let out_txt = sdir.join("log").join("outputs").join("t001_c1.txt");
+        fs::write(&out_txt, "$ echo hi\nhi from python\n").unwrap();
+        fs::write(
+            sdir.join("log").join("journal.jsonl"),
+            format!(
+                "{}\n{}\n{}\n{}\n",
+                json!({"ts": 1766000001.0, "turn": 1, "kind": "user", "text": "Run echo"}),
+                json!({"ts": 1766000002.0, "turn": 1, "kind": "tool_call", "tool": "bash", "args": "{\"command\":\"echo hi\"}"}),
+                json!({"ts": 1766000002.2, "turn": 1, "kind": "tool_result", "tool": "bash", "exit_code": 0, "killed": false, "duration_s": 0.2, "output": out_txt.to_string_lossy()}),
+                json!({"ts": 1766000003.0, "turn": 1, "kind": "assistant", "text": "Done!"})
+            ),
+        )
+        .unwrap();
+
+        let srv = start_web_server(WebServerOptions {
+            port: 0,
+            cwd: work_canon.clone(),
+            token: None,
+            background_mode: true,
+            desktop: None,
+        })
+        .await
+        .unwrap();
+
+        let client = reqwest::Client::new();
+        let base = format!("http://127.0.0.1:{}", srv.port);
+
+        // 1. Overview state must load Python config, trust, and Python session!
+        let st_json: Value = client
+            .get(format!("{base}/api/state"))
+            .bearer_auth(&srv.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st_json["trust"], true);
+        assert_eq!(st_json["model"], "gpt-6.3-astra");
+        assert_eq!(st_json["reasoning_effort"], "max");
+        assert_eq!(st_json["sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(st_json["sessions"][0]["id"], sid);
+        let overview_scope = st_json["models_scope"].as_str().unwrap().to_string();
+
+        // 2. GET /api/models MUST return exact matching models_scope so app.js never discards models!
+        let models_json: Value = client
+            .get(format!("{base}/api/models"))
+            .bearer_auth(&srv.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(models_json["models_scope"], overview_scope);
+        assert!(models_json["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m == "gpt-6.3-astra"));
+
+        // 3. Opening existing Python session returns matching models_scope AND renders paired tool_call/tool_result!
+        let open_json: Value = client
+            .get(format!("{base}/api/sessions/{sid}?history=recent"))
+            .bearer_auth(&srv.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let sess_scope = open_json["state"]["models_scope"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let hist = open_json["history"].as_array().unwrap();
+        assert_eq!(hist.len(), 3);
+        assert_eq!(hist[1]["type"], "tool");
+        assert_eq!(hist[1]["output"], "hi from python");
+
+        let sess_models: Value = client
+            .get(format!("{base}/api/sessions/{sid}/models"))
+            .bearer_auth(&srv.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(sess_models["models_scope"], sess_scope);
+
+        // 4. Secondary connection live discovery (`GET /api/models?connection=gigalegal`) + activation scope match!
+        let conn_models: Value = client
+            .get(format!("{base}/api/models?connection=gigalegal"))
+            .bearer_auth(&srv.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let gigalegal_scope = conn_models["models_scope"].as_str().unwrap().to_string();
+        let discovered = conn_models["models"].as_array().unwrap();
+        assert!(discovered.iter().any(|m| m == "router-model-alpha"));
+        assert!(discovered.iter().any(|m| m == "router-model-beta"));
+
+        // Activate gigalegal connection and verify overview scope matches gigalegal_scope
+        client
+            .post(format!("{base}/api/workbench/connection"))
+            .bearer_auth(&srv.token)
+            .json(&json!({ "operation": "activate", "id": "gigalegal", "model": "router-model-alpha" }))
+            .send()
+            .await
+            .unwrap();
+        let st_after: Value = client
+            .get(format!("{base}/api/state"))
+            .bearer_auth(&srv.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(st_after["connection"], "gigalegal");
+        assert_eq!(st_after["model"], "router-model-alpha");
+        assert_eq!(st_after["models_scope"], gigalegal_scope);
+
+        RunningWebServer::shutdown_state(&srv.state);
+    }
 }

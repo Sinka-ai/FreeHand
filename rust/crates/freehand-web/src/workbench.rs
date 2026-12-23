@@ -2,18 +2,21 @@ pub use crate::pty_terminal::TerminalHub;
 pub use crate::sqlite_state::WorkbenchStateStore;
 
 use axum::http::StatusCode;
-use freehand_core::auth::AuthStore;
+use freehand_core::auth::{resolve_credential, AuthStore};
 use freehand_core::config::{
     default_api_base_for_provider, default_model_for_provider, ensure_dir_0700, find_git_root,
-    freehand_home, lookup_model_metadata, write_atomic_0600, UserConfig, SERVICES,
+    freehand_home, lookup_model_metadata, write_atomic_0600, SessionConfig, UserConfig, SERVICES,
 };
 use freehand_core::session::{list_all_sessions, SessionHandle};
 use serde_json::{json, Map, Value};
-use std::collections::{BTreeMap, HashSet};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command as StdCommand, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 use tokio::sync::broadcast;
 
 /// Optional native desktop hooks provided when `freehand-web` runs embedded inside `freehand-desktop` (Tauri v2).
@@ -389,10 +392,13 @@ pub fn compute_connection_credential(conn_cfg: &Map<String, Value>) -> Value {
 
 pub fn materialize_connections(cfg: &UserConfig) -> (String, BTreeMap<String, Value>) {
     let mut profiles = cfg.connections.clone();
-    let flat = flat_connection_config(cfg);
+    let (_, merged_active) = cfg.effective_connection_config();
 
     let active_cid = match cfg.active_connection.as_ref() {
         Some(cid) if profiles.contains_key(cid) => cid.clone(),
+        _ if profiles.contains_key("current") && cfg.active_connection.is_none() => {
+            "current".to_string()
+        }
         _ => {
             let cid = if !profiles.contains_key("current") {
                 "current".to_string()
@@ -402,8 +408,8 @@ pub fn materialize_connections(cfg: &UserConfig) -> (String, BTreeMap<String, Va
             profiles.insert(
                 cid.clone(),
                 json!({
-                    "name": connection_label(&flat),
-                    "config": Value::Object(flat.clone()),
+                    "name": connection_label(&merged_active),
+                    "config": Value::Object(merged_active.clone()),
                 }),
             );
             cid
@@ -411,7 +417,7 @@ pub fn materialize_connections(cfg: &UserConfig) -> (String, BTreeMap<String, Va
     };
 
     if let Some(Value::Object(ref mut active_prof)) = profiles.get_mut(&active_cid) {
-        active_prof.insert("config".into(), Value::Object(flat));
+        active_prof.insert("config".into(), Value::Object(merged_active));
     }
 
     (active_cid, profiles)
@@ -812,7 +818,402 @@ pub fn mutate_connection(body: &Value) -> Result<Value, WorkbenchApiError> {
     }))
 }
 
-pub fn connection_models(
+pub fn compute_models_scope(
+    connection_id: &str,
+    provider: &str,
+    api_base: &str,
+    api_key_env: Option<&str>,
+    auth: &str,
+    gateway: Option<&Value>,
+) -> String {
+    let cid = if connection_id.trim().is_empty() {
+        "current"
+    } else {
+        connection_id.trim()
+    };
+    let prov = if provider.trim().is_empty() {
+        "openai-responses"
+    } else {
+        provider.trim()
+    };
+    let base = if api_base.trim().is_empty() {
+        default_api_base_for_provider(prov)
+    } else {
+        api_base.trim()
+    }
+    .trim_end_matches('/');
+    let env_key = api_key_env.unwrap_or("").trim();
+    let auth_mode = if auth.trim().is_empty() {
+        "auto"
+    } else {
+        auth.trim()
+    };
+    let gw_json = gateway
+        .filter(|v| !v.is_null())
+        .and_then(|v| serde_json::to_string(v).ok())
+        .unwrap_or_default();
+
+    let mut hasher = Sha256::new();
+    hasher.update(format!("{cid}|{prov}|{base}|{env_key}|{auth_mode}|{gw_json}").as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+const MODELS_CACHE_TTL: Duration = Duration::from_secs(600);
+
+fn live_models_cache() -> &'static Mutex<HashMap<String, (Instant, Vec<String>)>> {
+    static CACHE: OnceLock<Mutex<HashMap<String, (Instant, Vec<String>)>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn merge_discovered_models_into_disk_cache(entries: &[(String, Option<String>, Option<u64>, Option<String>, Option<Value>)]) {
+    if entries.is_empty() {
+        return;
+    }
+    let cache_path = freehand_home().join("models.json");
+    let mut doc: Value = fs::read_to_string(&cache_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_else(|| json!({}));
+    let Some(root) = doc.as_object_mut() else {
+        return;
+    };
+    if !root.get("models").map(|m| m.is_object()).unwrap_or(false) {
+        root.insert("models".into(), json!({}));
+    }
+    if let Some(models_map) = root.get_mut("models").and_then(|m| m.as_object_mut()) {
+        for (slug, display_name, cw, vis, modalities) in entries {
+            if slug.is_empty() {
+                continue;
+            }
+            let mut entry_obj = models_map
+                .get(slug)
+                .and_then(|e| e.as_object())
+                .cloned()
+                .unwrap_or_default();
+            if let Some(dn) = display_name {
+                entry_obj.insert("display_name".into(), Value::String(dn.clone()));
+            }
+            if let Some(w) = cw {
+                if *w > 0 {
+                    entry_obj.insert("context_window".into(), json!(w));
+                }
+            }
+            if let Some(v) = vis {
+                entry_obj.insert("visibility".into(), Value::String(v.clone()));
+            }
+            if let Some(mods) = modalities {
+                entry_obj.insert("input_modalities".into(), mods.clone());
+            }
+            models_map.insert(slug.clone(), Value::Object(entry_obj));
+        }
+    }
+    root.insert(
+        "fetched".into(),
+        json!(freehand_core::session::now_unix()),
+    );
+    if let Ok(bytes) = serde_json::to_vec_pretty(&doc) {
+        let _ = write_atomic_0600(&cache_path, &bytes);
+    }
+}
+
+fn cached_openai_models_from_disk() -> Vec<String> {
+    let cache_path = freehand_home().join("models.json");
+    let Ok(raw) = fs::read_to_string(cache_path) else {
+        return Vec::new();
+    };
+    let Ok(doc) = serde_json::from_str::<Value>(&raw) else {
+        return Vec::new();
+    };
+    let Some(models_map) = doc.get("models").and_then(|m| m.as_object()) else {
+        return Vec::new();
+    };
+    let mut slugs: Vec<String> = models_map
+        .iter()
+        .filter_map(|(slug, info)| {
+            let vis = info
+                .get("visibility")
+                .and_then(|v| v.as_str())
+                .unwrap_or("list");
+            if vis != "list" || slug.is_empty() || slug.contains('/') || slug.starts_with("claude") {
+                return None;
+            }
+            Some(slug.clone())
+        })
+        .collect();
+    slugs.sort_by(|a, b| b.cmp(a));
+    slugs
+}
+
+async fn try_fetch_live_models(cfg: &SessionConfig) -> Option<Vec<String>> {
+    if cfg.auth == "google" || cfg.provider == "vertex" || cfg.provider == "vertex-claude" {
+        return None;
+    }
+
+    let target_cfg = if let Some(gw) = cfg.extra.get("gateway").and_then(|g| g.as_object()) {
+        let gw_base = gw.get("api_base").and_then(|v| v.as_str())?.trim().to_string();
+        if gw_base.is_empty() {
+            return None;
+        }
+        let gw_env = gw
+            .get("api_key_env")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        SessionConfig {
+            provider: "openai-chat".to_string(),
+            model: cfg.model.clone(),
+            api_base: gw_base,
+            api_key_env: gw_env,
+            auth: "auto".to_string(),
+            ..cfg.clone()
+        }
+    } else {
+        cfg.clone()
+    };
+
+    // Never wrap OAuth refresh inside a short timeout: refresh token rotation must complete cleanly.
+    let resolved = resolve_credential(&target_cfg).await.ok();
+    let token = resolved.as_ref().map(|c| c.token.as_str()).unwrap_or("");
+
+    let can_fetch = !token.is_empty()
+        || target_cfg.provider == "openai-chat"
+        || target_cfg.auth == "none";
+    if !can_fetch {
+        return None;
+    }
+
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(4))
+        .build()
+        .ok()?;
+
+    let base = target_cfg.api_base.trim_end_matches('/');
+    let req = if target_cfg.provider == "anthropic" {
+        if token.is_empty() {
+            return None;
+        }
+        let url = if base.ends_with("/v1") {
+            format!("{base}/models?limit=1000")
+        } else {
+            format!("{base}/v1/models?limit=1000")
+        };
+        client
+            .get(&url)
+            .header("Accept", "application/json")
+            .header("User-Agent", format!("freehand/{}", freehand_core::VERSION))
+            .header("x-api-key", token)
+            .header("anthropic-version", "2023-06-01")
+    } else {
+        let url = format!("{base}/models");
+        let mut r = client
+            .get(&url)
+            .header("Accept", "application/json")
+            .header("User-Agent", format!("freehand/{}", freehand_core::VERSION));
+        if !token.is_empty() {
+            r = r.header("Authorization", format!("Bearer {token}"));
+        }
+        r
+    };
+
+    let resp = req.send().await.ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let data: Value = resp.json().await.ok()?;
+
+    let mut slugs = Vec::new();
+    let mut seen = HashSet::new();
+    let mut disk_updates = Vec::new();
+
+    if let Some(arr) = data.get("models").and_then(|m| m.as_array()) {
+        for item in arr {
+            let Some(slug) = item
+                .get("slug")
+                .or_else(|| item.get("id"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let vis = item
+                .get("visibility")
+                .and_then(|v| v.as_str())
+                .unwrap_or("list");
+            let dn = item
+                .get("display_name")
+                .or_else(|| item.get("name"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let cw = item.get("context_window").and_then(|v| v.as_u64());
+            let mods = item.get("input_modalities").cloned();
+            disk_updates.push((slug.to_string(), dn, cw, Some(vis.to_string()), mods));
+            if vis == "list" && seen.insert(slug.to_string()) {
+                slugs.push(slug.to_string());
+            }
+        }
+    } else if let Some(arr) = data.get("data").and_then(|m| m.as_array()) {
+        for item in arr {
+            let Some(slug) = item
+                .get("id")
+                .or_else(|| item.get("slug"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+            else {
+                continue;
+            };
+            let dn = item
+                .get("display_name")
+                .or_else(|| item.get("name"))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            let cw = item
+                .get("context_window")
+                .or_else(|| item.get("context_length"))
+                .or_else(|| item.get("max_model_len"))
+                .or_else(|| item.get("input_token_limit"))
+                .or_else(|| item.get("max_input_tokens"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| {
+                    item.get("top_provider")
+                        .and_then(|tp| tp.get("context_length"))
+                        .and_then(|v| v.as_u64())
+                });
+            disk_updates.push((slug.to_string(), dn, cw, None, None));
+            if seen.insert(slug.to_string()) {
+                slugs.push(slug.to_string());
+            }
+        }
+    }
+
+    merge_discovered_models_into_disk_cache(&disk_updates);
+    if slugs.is_empty() {
+        None
+    } else {
+        Some(slugs)
+    }
+}
+
+pub async fn discover_models_for_config(
+    cfg: &SessionConfig,
+    curated_fn: impl Fn(&str, &str) -> Vec<String>,
+) -> Vec<String> {
+    let cache_key = compute_models_scope(
+        "cache",
+        &cfg.provider,
+        &cfg.api_base,
+        cfg.api_key_env.as_deref(),
+        &cfg.auth,
+        cfg.extra.get("gateway"),
+    );
+
+    if let Ok(guard) = live_models_cache().lock() {
+        if let Some((ts, cached)) = guard.get(&cache_key) {
+            if ts.elapsed() < MODELS_CACHE_TTL && !cached.is_empty() {
+                let mut out = cached.clone();
+                if !cfg.model.is_empty() && !out.iter().any(|m| m == &cfg.model) {
+                    out.insert(0, cfg.model.clone());
+                }
+                return out;
+            }
+        }
+    }
+
+    if let Some(mut live) = try_fetch_live_models(cfg).await {
+        if let Ok(mut guard) = live_models_cache().lock() {
+            guard.insert(cache_key, (Instant::now(), live.clone()));
+        }
+        if !cfg.model.is_empty() && !live.iter().any(|m| m == &cfg.model) {
+            live.insert(0, cfg.model.clone());
+        }
+        return live;
+    }
+
+    let mut fallback = Vec::new();
+    let is_official_openai = cfg.provider == "openai-responses"
+        && cfg
+            .api_base
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case("https://api.openai.com/v1");
+    if is_official_openai {
+        for m in cached_openai_models_from_disk() {
+            if !fallback.contains(&m) {
+                fallback.push(m);
+            }
+        }
+    }
+    for m in curated_fn(&cfg.provider, &cfg.model) {
+        if !fallback.contains(&m) {
+            fallback.push(m);
+        }
+    }
+    if !cfg.model.is_empty() && !fallback.iter().any(|m| m == &cfg.model) {
+        fallback.insert(0, cfg.model.clone());
+    }
+    fallback
+}
+
+pub fn session_config_from_connection_map(
+    cid: &str,
+    conn_cfg: &Map<String, Value>,
+) -> SessionConfig {
+    let prov = conn_cfg
+        .get("provider")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("openai-responses")
+        .to_string();
+    let model = conn_cfg
+        .get("model")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_model_for_provider(&prov))
+        .to_string();
+    let api_base = conn_cfg
+        .get("api_base")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_api_base_for_provider(&prov))
+        .to_string();
+    let api_key_env = conn_cfg
+        .get("api_key_env")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let auth = conn_cfg
+        .get("auth")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("auto")
+        .to_string();
+    let effort = conn_cfg
+        .get("reasoning_effort")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("high")
+        .to_string();
+    let mut extra = Map::new();
+    extra.insert("connection_id".into(), Value::String(cid.to_string()));
+    if let Some(gw) = conn_cfg.get("gateway") {
+        if !gw.is_null() {
+            extra.insert("gateway".into(), gw.clone());
+        }
+    }
+    SessionConfig {
+        provider: prov,
+        model,
+        api_base,
+        api_key_env,
+        auth,
+        reasoning_effort: effort,
+        extra,
+        ..SessionConfig::default()
+    }
+}
+
+pub async fn connection_models(
     cid: &str,
     curated_fn: impl Fn(&str, &str) -> Vec<String>,
 ) -> Result<Value, WorkbenchApiError> {
@@ -826,16 +1227,8 @@ pub fn connection_models(
         .and_then(|c| c.as_object())
         .cloned()
         .unwrap_or_default();
-    let prov = conn_cfg
-        .get("provider")
-        .and_then(|v| v.as_str())
-        .unwrap_or("openai-responses");
-    let current = conn_cfg
-        .get("model")
-        .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| default_model_for_provider(prov))
-        .to_string();
+    let sess_cfg = session_config_from_connection_map(cid, &conn_cfg);
+    let current = sess_cfg.model.clone();
 
     let saved: Option<Vec<String>> = prof
         .get("models")
@@ -848,7 +1241,18 @@ pub fn connection_models(
         })
         .filter(|v: &Vec<String>| !v.is_empty());
 
-    let models = saved.unwrap_or_else(|| curated_fn(prov, &current));
+    let models = match saved {
+        Some(list) => list,
+        None => discover_models_for_config(&sess_cfg, curated_fn).await,
+    };
+    let models_scope = compute_models_scope(
+        cid,
+        &sess_cfg.provider,
+        &sess_cfg.api_base,
+        sess_cfg.api_key_env.as_deref(),
+        &sess_cfg.auth,
+        sess_cfg.extra.get("gateway"),
+    );
     let mut metadata = Map::new();
     let mut efforts = Map::new();
     for m in &models {
@@ -867,7 +1271,7 @@ pub fn connection_models(
     Ok(json!({
         "models": models,
         "current": current,
-        "models_scope": format!("{prov}:{cid}"),
+        "models_scope": models_scope,
         "efforts": efforts,
         "metadata": metadata,
     }))
@@ -1417,7 +1821,7 @@ fn register_project_in_config(path: &Path) {
     let mut cfg = UserConfig::load();
     cfg.projects
         .entry(path.to_string_lossy().to_string())
-        .or_insert(true);
+        .or_insert_with(|| Value::String("trusted".into()));
     let _ = cfg.save();
 }
 

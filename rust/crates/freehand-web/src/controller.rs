@@ -12,7 +12,6 @@ use freehand_core::transcript::TranscriptManager;
 use freehand_core::ws_responses::should_use_ws_responses;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -1063,9 +1062,20 @@ pub fn build_controller_state(inner: &ControllerInner) -> Value {
 
     let snaps = SnapshotManager::new(&PathBuf::from(&s.config.workdir), &s.dir, &s.id);
 
-    let mut scope_hasher = Sha256::new();
-    scope_hasher.update(format!("{}:{}", s.config.provider, s.config.api_base).as_bytes());
-    let models_scope = hex::encode(scope_hasher.finalize())[..16].to_string();
+    let conn_id = s
+        .config
+        .extra
+        .get("connection_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("current");
+    let models_scope = crate::workbench::compute_models_scope(
+        conn_id,
+        &s.config.provider,
+        &s.config.api_base,
+        s.config.api_key_env.as_deref(),
+        &s.config.auth,
+        s.config.extra.get("gateway"),
+    );
 
     let queued_texts: Vec<String> = inner.queue.iter().map(|q| q.text.clone()).collect();
     let queued_msgs: Vec<Value> = inner
@@ -1083,12 +1093,6 @@ pub fn build_controller_state(inner: &ControllerInner) -> Value {
 
     let steer_capable =
         should_use_ws_responses(&s.config, true, false) && inner.transport_notice.is_none();
-    let conn_id = s
-        .config
-        .extra
-        .get("connection_id")
-        .and_then(|v| v.as_str())
-        .unwrap_or("current");
 
     json!({
         "id": s.id,
@@ -1313,6 +1317,7 @@ fn parse_journal_full(session_dir: &Path) -> (Vec<Value>, Vec<TurnBoundary>, usi
 
     let mut events: Vec<Value> = Vec::new();
     let mut turns: Vec<TurnBoundary> = Vec::new();
+    let mut pending_py_tool: Option<(String, Value, f64)> = None;
     let mut offset = 0usize;
     let mut line_no = 0usize;
 
@@ -1327,6 +1332,24 @@ fn parse_journal_full(session_dir: &Path) -> (Vec<Value>, Vec<TurnBoundary>, usi
         };
         let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or("");
         let at = v.get("ts").and_then(|t| t.as_f64()).unwrap_or(0.0);
+
+        if matches!(
+            kind,
+            "user" | "assistant" | "rewind" | "interrupt" | "turn_end"
+        ) {
+            if let Some((t_name, t_args, t_at)) = pending_py_tool.take() {
+                events.push(json!({
+                    "type": "tool",
+                    "name": t_name,
+                    "args": t_args,
+                    "done": false,
+                    "ok": false,
+                    "status": if kind == "interrupt" { "stopped" } else { "no result" },
+                    "output": "",
+                    "at": t_at,
+                }));
+            }
+        }
 
         match kind {
             "user" => {
@@ -1424,6 +1447,140 @@ fn parse_journal_full(session_dir: &Path) -> (Vec<Value>, Vec<TurnBoundary>, usi
                     "at": at,
                 }));
             }
+            "tool_call" => {
+                let tool_name = v
+                    .get("tool")
+                    .or_else(|| v.get("name"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("bash")
+                    .to_string();
+                let args_val = match v.get("args") {
+                    Some(Value::String(s)) => {
+                        serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({ "command": s }))
+                    }
+                    Some(Value::Object(map)) => {
+                        if let Some(trunc) = map.get("_truncated").and_then(|t| t.as_str()) {
+                            json!({ "command": trunc })
+                        } else {
+                            Value::Object(map.clone())
+                        }
+                    }
+                    _ => json!({}),
+                };
+                if tool_name == "finish" {
+                    let summary = args_val
+                        .get("summary")
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("");
+                    if !summary.is_empty() {
+                        events.push(json!({
+                            "type": "finish",
+                            "summary": summary,
+                            "at": at,
+                        }));
+                    }
+                } else {
+                    if let Some((prev_name, prev_args, prev_at)) = pending_py_tool.take() {
+                        events.push(json!({
+                            "type": "tool",
+                            "name": prev_name,
+                            "args": prev_args,
+                            "done": false,
+                            "ok": false,
+                            "status": "no result",
+                            "output": "",
+                            "at": prev_at,
+                        }));
+                    }
+                    pending_py_tool = Some((tool_name, args_val, at));
+                }
+            }
+            "tool_result" => {
+                let tool_name = v
+                    .get("tool")
+                    .or_else(|| v.get("name"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("bash")
+                    .to_string();
+                if tool_name != "finish" {
+                    let (p_name, p_args, _p_at) = pending_py_tool
+                        .take()
+                        .unwrap_or_else(|| (tool_name, json!({}), at));
+                    let killed = v.get("killed").and_then(|b| b.as_bool()).unwrap_or(false);
+                    let exit_code = v.get("exit_code").and_then(|i| i.as_i64()).unwrap_or(0);
+                    let dur = v.get("duration_s").and_then(|f| f.as_f64()).unwrap_or(0.0);
+                    let ok = !killed && exit_code == 0;
+                    let status = if p_name == "bash" {
+                        if killed {
+                            format!("killed after {dur:.1}s")
+                        } else if ok {
+                            format!("{dur:.1}s")
+                        } else {
+                            format!("exit {exit_code} · {dur:.1}s")
+                        }
+                    } else {
+                        String::new()
+                    };
+                    let out_raw = v.get("output").and_then(|s| s.as_str()).unwrap_or("");
+                    let output_text = if p_name == "bash" {
+                        freehand_core::session::read_python_tool_output(session_dir, out_raw)
+                            .trim_end_matches('\n')
+                            .to_string()
+                    } else {
+                        String::new()
+                    };
+                    events.push(json!({
+                        "type": "tool",
+                        "name": p_name,
+                        "args": p_args,
+                        "done": true,
+                        "ok": ok,
+                        "status": status,
+                        "output": output_text,
+                        "at": at,
+                    }));
+                }
+            }
+            "tool_error" => {
+                let err_msg = v
+                    .get("error")
+                    .or_else(|| v.get("message"))
+                    .and_then(|s| s.as_str())
+                    .unwrap_or("tool error");
+                if let Some((p_name, p_args, _p_at)) = pending_py_tool.take() {
+                    events.push(json!({
+                        "type": "tool",
+                        "name": p_name,
+                        "args": p_args,
+                        "done": true,
+                        "ok": false,
+                        "status": "error",
+                        "output": err_msg,
+                        "at": at,
+                    }));
+                }
+            }
+            "finish" => {
+                let summary = v.get("summary").and_then(|s| s.as_str()).unwrap_or("");
+                if !summary.is_empty() {
+                    events.push(json!({
+                        "type": "finish",
+                        "summary": summary,
+                        "at": at,
+                    }));
+                }
+            }
+            "interrupt" => {
+                if let Some(last) = events.last_mut() {
+                    if last.get("type").and_then(|t| t.as_str()) == Some("assistant") {
+                        last["cut"] = json!(true);
+                    }
+                }
+                events.push(json!({
+                    "type": "interrupt",
+                    "at": at,
+                }));
+            }
             "context_edit" | "transcript_edit" => {
                 events.push(json!({
                     "type": "context_edit",
@@ -1473,6 +1630,19 @@ fn parse_journal_full(session_dir: &Path) -> (Vec<Value>, Vec<TurnBoundary>, usi
             }
             _ => {}
         }
+    }
+
+    if let Some((t_name, t_args, t_at)) = pending_py_tool.take() {
+        events.push(json!({
+            "type": "tool",
+            "name": t_name,
+            "args": t_args,
+            "done": false,
+            "ok": false,
+            "status": "no result",
+            "output": "",
+            "at": t_at,
+        }));
     }
 
     (events, turns, raw_bytes.len(), line_no)

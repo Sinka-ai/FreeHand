@@ -9,14 +9,16 @@ use crate::security::{
     api_error, apply_security_headers, bad_host_response, SecurityGate, TICKET_TTL,
 };
 use crate::workbench::{
-    cleanup_workspace, compute_connection_credential, config_problem, connection_models,
-    connections_overview, create_new_worktree, disk_free_bytes, execute_git_action,
-    get_advanced_settings, get_project_scripts, git_branch_for_dir, git_commit_patch_json,
-    git_detailed_json, git_diff_file_json, git_summary_json, list_directory_items,
-    list_user_skills, list_workspaces, load_trashed_sessions, materialize_connections,
-    mutate_connection, mutate_user_skill, open_in_editor, parse_csv_rows, read_csv_preview,
-    repair_config, save_advanced_settings, save_as_or_promote, save_project_scripts,
-    search_project_files, DesktopBridge, TerminalHub, WorkbenchApiError, WorkbenchStateStore,
+    cleanup_workspace, compute_connection_credential, compute_models_scope, config_problem,
+    connection_models, connections_overview, create_new_worktree, discover_models_for_config,
+    disk_free_bytes, execute_git_action, get_advanced_settings, get_project_scripts,
+    git_branch_for_dir, git_commit_patch_json, git_detailed_json, git_diff_file_json,
+    git_summary_json, list_directory_items, list_user_skills, list_workspaces,
+    load_trashed_sessions, materialize_connections, mutate_connection, mutate_user_skill,
+    open_in_editor, parse_csv_rows, read_csv_preview, repair_config, save_advanced_settings,
+    save_as_or_promote, save_project_scripts, search_project_files,
+    session_config_from_connection_map, DesktopBridge, TerminalHub, WorkbenchApiError,
+    WorkbenchStateStore,
 };
 use axum::body::Body;
 use axum::extract::{DefaultBodyLimit, Path as AxumPath, Query, State};
@@ -29,8 +31,8 @@ use freehand_core::auth::{
     list_credential_statuses, remove_service_credential, save_service_api_key, AuthStore,
 };
 use freehand_core::config::{
-    default_api_base_for_provider, default_model_for_provider, find_git_root, find_service,
-    freehand_home, lookup_model_icon_slug, lookup_model_metadata, lookup_model_svg, UserConfig,
+    find_git_root, find_service, freehand_home, lookup_model_icon_slug, lookup_model_metadata,
+    lookup_model_svg, UserConfig, DEFAULT_EFFORTS,
 };
 use freehand_core::export::{export_session_html, export_session_markdown};
 use freehand_core::mcp::{
@@ -49,7 +51,6 @@ use freehand_core::snapshots::SnapshotManager;
 use freehand_core::transcript::TranscriptManager;
 use freehand_core::VERSION;
 use serde_json::{json, Map, Value};
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -409,41 +410,36 @@ async fn handle_state(
         current_sessions = no_project_rows.clone();
     }
 
-    let provider = user_cfg
-        .provider
-        .clone()
-        .unwrap_or_else(|| "openai-responses".into());
-    let model = user_cfg
-        .model
-        .clone()
-        .unwrap_or_else(|| default_model_for_provider(&provider).into());
-    let api_base = user_cfg
-        .api_base
-        .clone()
-        .unwrap_or_else(|| default_api_base_for_provider(&provider).into());
-    let effort = user_cfg
-        .reasoning_effort
-        .clone()
-        .unwrap_or_else(|| "high".into());
+    let (active_conn, profiles) = materialize_connections(&user_cfg);
+    let eff_conn = profiles
+        .get(&active_conn)
+        .and_then(|p| p.get("config"))
+        .and_then(|c| c.as_object())
+        .cloned()
+        .unwrap_or_else(|| user_cfg.effective_connection_config().1);
+    let dummy_cfg = session_config_from_connection_map(&active_conn, &eff_conn);
+    let model = dummy_cfg.model.clone();
+    let effort = dummy_cfg.reasoning_effort.clone();
     let md = lookup_model_metadata(&model);
 
     let creds = list_credential_statuses();
-    let ready = creds.iter().any(|c| c.present);
+    let ready = creds.iter().any(|c| c.present)
+        || compute_connection_credential(&eff_conn)
+            .get("ready")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
 
-    let dummy_cfg = freehand_core::config::SessionConfig {
-        provider: provider.clone(),
-        model: model.clone(),
-        api_base: api_base.clone(),
-        api_key_env: user_cfg.api_key_env.clone(),
-        ..Default::default()
-    };
     let (service_name, _) = describe_service_and_account(&dummy_cfg, &AuthStore::load());
 
-    let mut scope_hasher = Sha256::new();
-    scope_hasher.update(format!("{provider}:{api_base}").as_bytes());
-    let models_scope = hex::encode(scope_hasher.finalize())[..16].to_string();
+    let models_scope = compute_models_scope(
+        &active_conn,
+        &dummy_cfg.provider,
+        &dummy_cfg.api_base,
+        dummy_cfg.api_key_env.as_deref(),
+        &dummy_cfg.auth,
+        dummy_cfg.extra.get("gateway"),
+    );
 
-    let (active_conn, profiles) = materialize_connections(&user_cfg);
     let mut connection_names = Map::new();
     for (cid, prof) in &profiles {
         if let Some(n) = prof.get("name").and_then(|v| v.as_str()) {
@@ -487,7 +483,7 @@ async fn handle_state(
         "trust": trust,
         "project": active_proj_path.map(|p| p.to_string_lossy().to_string()),
         "efforts": md.efforts,
-        "default_efforts": ["low", "medium", "high"],
+        "default_efforts": DEFAULT_EFFORTS,
         "theme": user_cfg.web_theme.unwrap_or_else(|| "dark".into()),
         "show_thinking": user_cfg.show_thinking.unwrap_or_else(|| "titles".into()),
         "ready": ready,
@@ -504,20 +500,45 @@ async fn handle_models(
         return resp;
     }
     if let Some(cid) = q.get("connection").filter(|s| !s.is_empty()) {
-        return match connection_models(cid, curated_models_for_provider) {
+        return match connection_models(cid, curated_models_for_provider).await {
             Ok(v) => json_ok(v),
             Err(e) => workbench_err_response(e),
         };
     }
 
     let user_cfg = UserConfig::load();
-    let provider = user_cfg
-        .provider
-        .unwrap_or_else(|| "openai-responses".into());
-    let current = user_cfg
-        .model
-        .unwrap_or_else(|| default_model_for_provider(&provider).into());
-    let models = curated_models_for_provider(&provider, &current);
+    let (active_conn, profiles) = materialize_connections(&user_cfg);
+    let eff_conn = profiles
+        .get(&active_conn)
+        .and_then(|p| p.get("config"))
+        .and_then(|c| c.as_object())
+        .cloned()
+        .unwrap_or_else(|| user_cfg.effective_connection_config().1);
+    let sess_cfg = session_config_from_connection_map(&active_conn, &eff_conn);
+    let current = sess_cfg.model.clone();
+    let saved: Option<Vec<String>> = profiles
+        .get(&active_conn)
+        .and_then(|p| p.get("models"))
+        .and_then(|m| m.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .filter(|v: &Vec<String>| !v.is_empty());
+    let models = match saved {
+        Some(list) => list,
+        None => discover_models_for_config(&sess_cfg, curated_models_for_provider).await,
+    };
+    let models_scope = compute_models_scope(
+        &active_conn,
+        &sess_cfg.provider,
+        &sess_cfg.api_base,
+        sess_cfg.api_key_env.as_deref(),
+        &sess_cfg.auth,
+        sess_cfg.extra.get("gateway"),
+    );
     let mut efforts = Map::new();
     for m in &models {
         efforts.insert(m.clone(), json!(lookup_model_metadata(m).efforts));
@@ -525,7 +546,7 @@ async fn handle_models(
     json_ok(json!({
         "models": models,
         "current": current,
-        "models_scope": provider,
+        "models_scope": models_scope,
         "efforts": efforts,
     }))
 }
@@ -770,14 +791,26 @@ fn build_signin_status_json(st: &AppState) -> Value {
 
 fn build_settings_json(st: &AppState, cwd: &Path) -> Value {
     let user_cfg = UserConfig::load();
-    let provider = user_cfg
-        .provider
-        .clone()
-        .unwrap_or_else(|| "openai-responses".into());
-    let model = user_cfg
-        .model
-        .clone()
-        .unwrap_or_else(|| default_model_for_provider(&provider).into());
+    let (active_cid, profiles) = materialize_connections(&user_cfg);
+    let active_prof = profiles.get(&active_cid);
+    let conn_name = active_prof
+        .and_then(|p| p.get("name"))
+        .and_then(|v| v.as_str())
+        .map(|s| Value::String(s.to_string()))
+        .unwrap_or(Value::Null);
+    let conn_cfg = active_prof
+        .and_then(|p| p.get("config"))
+        .and_then(|c| c.as_object())
+        .cloned()
+        .unwrap_or_default();
+    let sess_cfg = session_config_from_connection_map(&active_cid, &conn_cfg);
+    let provider = sess_cfg.provider.clone();
+    let model = sess_cfg.model.clone();
+    let api_base = conn_cfg
+        .get("api_base")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string())
+        .or_else(|| user_cfg.api_base.clone());
     let creds = list_credential_statuses();
     let skills: Vec<Value> = discover_skills(cwd, true)
         .into_iter()
@@ -801,18 +834,6 @@ fn build_settings_json(st: &AppState, cwd: &Path) -> Value {
         })
         .collect();
 
-    let (active_cid, profiles) = materialize_connections(&user_cfg);
-    let active_prof = profiles.get(&active_cid);
-    let conn_name = active_prof
-        .and_then(|p| p.get("name"))
-        .and_then(|v| v.as_str())
-        .map(|s| Value::String(s.to_string()))
-        .unwrap_or(Value::Null);
-    let conn_cfg = active_prof
-        .and_then(|p| p.get("config"))
-        .and_then(|c| c.as_object())
-        .cloned()
-        .unwrap_or_default();
     let conn_cred = compute_connection_credential(&conn_cfg);
 
     let home = freehand_home();
@@ -830,7 +851,7 @@ fn build_settings_json(st: &AppState, cwd: &Path) -> Value {
         "model": model,
         "current": model,
         "gateway": conn_cfg.contains_key("gateway"),
-        "api_base": user_cfg.api_base,
+        "api_base": api_base,
         "connection_name": conn_name,
         "connection_credential": conn_cred,
         "values": {
@@ -1163,7 +1184,7 @@ async fn handle_session_events(
         HeaderValue::from_static("text/event-stream; charset=utf-8"),
     );
     resp.headers_mut()
-        .insert("Connection", HeaderValue::from_static("close"));
+        .insert("X-Accel-Buffering", HeaderValue::from_static("no"));
     resp
 }
 
@@ -1361,14 +1382,46 @@ async fn handle_session_models(
     let Ok(ctrl) = st.hub.get_or_load(&sid) else {
         return api_error(StatusCode::NOT_FOUND, "not_found", "Session not found");
     };
-    let (provider, current) = {
+    let sess_cfg = {
         let g = ctrl.inner.lock().unwrap();
-        (
-            g.session.config.provider.clone(),
-            g.session.config.model.clone(),
-        )
+        g.session.config.clone()
     };
-    let models = curated_models_for_provider(&provider, &current);
+    let conn_id = sess_cfg
+        .extra
+        .get("connection_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("current");
+    let current = sess_cfg.model.clone();
+    let user_cfg = UserConfig::load();
+    let (_, profiles) = materialize_connections(&user_cfg);
+    let saved: Option<Vec<String>> = profiles
+        .get(conn_id)
+        .and_then(|p| p.get("models"))
+        .and_then(|m| m.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .filter(|v: &Vec<String>| !v.is_empty());
+    let models = match saved {
+        Some(mut list) => {
+            if !current.is_empty() && !list.iter().any(|m| m == &current) {
+                list.insert(0, current.clone());
+            }
+            list
+        }
+        None => discover_models_for_config(&sess_cfg, curated_models_for_provider).await,
+    };
+    let models_scope = compute_models_scope(
+        conn_id,
+        &sess_cfg.provider,
+        &sess_cfg.api_base,
+        sess_cfg.api_key_env.as_deref(),
+        &sess_cfg.auth,
+        sess_cfg.extra.get("gateway"),
+    );
     let mut efforts = Map::new();
     for m in &models {
         efforts.insert(m.clone(), json!(lookup_model_metadata(m).efforts));
@@ -1376,7 +1429,7 @@ async fn handle_session_models(
     json_ok(json!({
         "models": models,
         "current": current,
-        "models_scope": provider,
+        "models_scope": models_scope,
         "efforts": efforts,
     }))
 }
@@ -1848,7 +1901,7 @@ async fn handle_workbench_post(
         },
         "connection-models" => {
             let cid = body.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            match connection_models(cid, curated_models_for_provider) {
+            match connection_models(cid, curated_models_for_provider).await {
                 Ok(v) => json_ok(v),
                 Err(e) => workbench_err_response(e),
             }
@@ -2180,7 +2233,9 @@ async fn handle_projects(
     if remove {
         cfg.projects.remove(&key);
     } else {
-        cfg.projects.entry(key.clone()).or_insert(true);
+        cfg.projects
+            .entry(key.clone())
+            .or_insert_with(|| Value::String("trusted".into()));
     }
     let _ = cfg.save();
     json_ok(json!({ "path": key }))
@@ -3506,6 +3561,8 @@ async fn handle_desktop_events(
         "Content-Type",
         HeaderValue::from_static("text/event-stream; charset=utf-8"),
     );
+    resp.headers_mut()
+        .insert("X-Accel-Buffering", HeaderValue::from_static("no"));
     resp
 }
 
@@ -3657,13 +3714,21 @@ pub fn curated_models_for_provider(provider: &str, current: &str) -> Vec<String>
         "anthropic" | "azure-claude" | "vertex-claude" => vec![
             "claude-opus-5-5".into(),
             "claude-sonnet-5-5".into(),
+            "claude-fable-5-2".into(),
             "claude-opus-4-5".into(),
             "claude-sonnet-4-5".into(),
             "claude-3-7-sonnet-latest".into(),
         ],
         "openai-responses" | "azure" => vec![
+            "gpt-6.3-astra".into(),
+            "gpt-6.2-astra".into(),
+            "gpt-6.2-sol".into(),
             "gpt-6.1-sol".into(),
+            "gpt-6.1-terra".into(),
             "gpt-6-astra".into(),
+            "gpt-6-sol".into(),
+            "gpt-6-luna".into(),
+            "gpt-5.6-sol".into(),
             "gpt-5".into(),
             "o3".into(),
             "o4-mini".into(),
@@ -3676,6 +3741,7 @@ pub fn curated_models_for_provider(provider: &str, current: &str) -> Vec<String>
             "gemini-2.5-pro".into(),
         ],
     };
+    list.retain(|m| !m.is_empty());
     if !current.is_empty() && !list.iter().any(|m| m == current) {
         list.insert(0, current.to_string());
     }

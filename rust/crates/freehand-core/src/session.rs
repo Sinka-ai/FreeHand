@@ -14,10 +14,11 @@ use std::path::{Path, PathBuf};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecord {
     pub id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_created_ts")]
     pub created: f64,
     #[serde(default)]
     pub interactive: bool,
@@ -31,8 +32,46 @@ pub struct SessionRecord {
     pub extra: Map<String, Value>,
 }
 
+pub fn parse_created_timestamp(val: &Value) -> Option<f64> {
+    match val {
+        Value::Number(n) => n.as_f64(),
+        Value::String(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            if let Ok(num) = trimmed.parse::<f64>() {
+                return Some(num);
+            }
+            if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(trimmed) {
+                return Some(dt.timestamp_millis() as f64 / 1000.0);
+            }
+            for fmt in ["%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%dT%H:%M:%S%.f%z"] {
+                if let Ok(dt) = chrono::DateTime::parse_from_str(trimmed, fmt) {
+                    return Some(dt.timestamp_millis() as f64 / 1000.0);
+                }
+            }
+            for fmt in ["%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M:%S"] {
+                if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(trimmed, fmt) {
+                    return Some(ndt.and_utc().timestamp_millis() as f64 / 1000.0);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn deserialize_created_ts<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<f64, D::Error> {
+    let val = Value::deserialize(d)?;
+    Ok(parse_created_timestamp(&val).unwrap_or(0.0))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionMeta {
+    #[serde(default)]
     pub session_id: String,
     #[serde(default)]
     pub turn: u64,
@@ -157,47 +196,80 @@ impl SessionHandle {
             )
         };
 
+        let (active_cid, eff_conn) = user_cfg.effective_connection_config();
+        let conn_str = |k: &str| {
+            eff_conn
+                .get(k)
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        };
+
         let provider = opts
             .provider
-            .or_else(|| user_cfg.provider.clone())
+            .or_else(|| conn_str("provider"))
             .unwrap_or_else(|| "openai-responses".to_string());
         let model = opts
             .model
-            .or_else(|| user_cfg.model.clone())
+            .or_else(|| conn_str("model"))
             .unwrap_or_else(|| default_model_for_provider(&provider).to_string());
         let api_base = opts
             .api_base
-            .or_else(|| user_cfg.api_base.clone())
+            .or_else(|| conn_str("api_base"))
             .unwrap_or_else(|| default_api_base_for_provider(&provider).to_string());
-        let api_key_env = opts.api_key_env.or_else(|| user_cfg.api_key_env.clone());
+        let api_key_env = opts.api_key_env.or_else(|| conn_str("api_key_env"));
+        let auth_mode = conn_str("auth").unwrap_or_else(|| "auto".to_string());
         let effort = opts
             .effort
-            .or_else(|| user_cfg.reasoning_effort.clone())
+            .or_else(|| conn_str("reasoning_effort"))
             .unwrap_or_else(|| "high".to_string());
 
         let md = lookup_model_metadata(&model);
         let progress_updates = user_cfg.progress_updates.unwrap_or(opts.interactive);
+
+        let mut extra = Map::new();
+        extra.insert("connection_id".into(), Value::String(active_cid));
+        for k in [
+            "gateway",
+            "model_defaults",
+            "model_options",
+            "service_tier",
+            "request_extra",
+        ] {
+            if let Some(v) = eff_conn.get(k) {
+                if !v.is_null() {
+                    extra.insert(k.to_string(), v.clone());
+                }
+            }
+        }
 
         let config = SessionConfig {
             provider,
             model,
             api_base,
             api_key_env,
-            auth: "auto".to_string(),
+            auth: auth_mode,
             workdir: workdir_path.to_string_lossy().to_string(),
             reasoning_effort: effort,
             bash_timeout_s: 120,
             tool_output_max_chars: 40_000,
-            context_window: md.context_window.or(Some(272_000)),
-            max_output_tokens: md.max_output_tokens,
+            context_window: eff_conn
+                .get("context_window")
+                .and_then(|v| v.as_u64())
+                .or(md.context_window)
+                .or(Some(272_000)),
+            max_output_tokens: eff_conn
+                .get("max_output_tokens")
+                .and_then(|v| v.as_u64())
+                .or(md.max_output_tokens),
             status_line: true,
             progress_updates,
             interactive: opts.interactive,
             web: opts.web,
-            compaction: None,
+            compaction: eff_conn.get("compaction").cloned().filter(|v| !v.is_null()),
             pricing_per_token: None,
             max_turns: 500,
-            extra: Map::new(),
+            extra,
         };
 
         let record = SessionRecord {
@@ -245,34 +317,70 @@ impl SessionHandle {
             .map(|s| s.to_string_lossy().to_string())
             .unwrap_or_else(|| "session".into());
 
-        let config: SessionConfig = if let Ok(raw) = fs::read_to_string(dir.join("config.json")) {
+        let mut has_explicit_workdir = false;
+        let mut config: SessionConfig = if let Ok(raw) = fs::read_to_string(dir.join("config.json"))
+        {
+            if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                has_explicit_workdir = v
+                    .get("workdir")
+                    .and_then(|w| w.as_str())
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+            }
             serde_json::from_str(&raw).unwrap_or_default()
         } else {
             SessionConfig::default()
         };
 
-        let record: SessionRecord = if let Ok(raw) = fs::read_to_string(dir.join("session.json")) {
-            serde_json::from_str(&raw)?
-        } else {
-            SessionRecord {
-                id: id.clone(),
-                cwd: Some(config.workdir.clone()),
-                project: Some(config.workdir.clone()),
-                created: file_mtime_f64(dir),
-                interactive: config.interactive,
-                title: String::new(),
-                pinned: false,
-                archived: false,
-                extra: Map::new(),
+        let mut record: SessionRecord =
+            if let Ok(raw) = fs::read_to_string(dir.join("session.json")) {
+                serde_json::from_str(&raw)?
+            } else {
+                SessionRecord {
+                    id: id.clone(),
+                    cwd: Some(config.workdir.clone()),
+                    project: Some(config.workdir.clone()),
+                    created: file_mtime_f64(dir),
+                    interactive: config.interactive,
+                    title: String::new(),
+                    pinned: false,
+                    archived: false,
+                    extra: Map::new(),
+                }
+            };
+        if record.id.is_empty() {
+            record.id = id.clone();
+        }
+        if record.created <= 0.0 {
+            record.created = file_mtime_f64(dir);
+        }
+        if !has_explicit_workdir {
+            if let Some(ref rec_cwd) = record.cwd {
+                if !rec_cwd.trim().is_empty() {
+                    config.workdir = rec_cwd.clone();
+                }
             }
-        };
+        }
 
-        let meta: SessionMeta =
+        let mut meta: SessionMeta =
             if let Ok(raw) = fs::read_to_string(dir.join(".state").join("meta.json")) {
                 serde_json::from_str(&raw).unwrap_or_else(|_| SessionMeta::new(&id))
             } else {
                 SessionMeta::new(&id)
             };
+        if meta.session_id.is_empty() {
+            meta.session_id = id.clone();
+        }
+        if meta.turn == 0 {
+            if let Some(mc) = meta.extra.get("model_calls").and_then(|v| v.as_u64()) {
+                meta.turn = mc;
+            }
+        }
+        if meta.commands_run == 0 {
+            if let Some(bc) = meta.extra.get("bash_calls").and_then(|v| v.as_u64()) {
+                meta.commands_run = bc;
+            }
+        }
 
         Ok(Self {
             id,
@@ -362,23 +470,50 @@ impl SessionHandle {
             return Vec::new();
         };
         let mut events = Vec::new();
+        let mut pending_py_tool: Option<(String, Value, f64)> = None;
+
         for line in raw.lines() {
             let Ok(v) = serde_json::from_str::<Value>(line) else {
                 continue;
             };
             let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or("");
             let at = v.get("ts").and_then(|t| t.as_f64()).unwrap_or(0.0);
+
+            if matches!(kind, "user" | "assistant" | "rewind" | "interrupt") {
+                if let Some((t_name, t_args, t_at)) = pending_py_tool.take() {
+                    events.push(json!({
+                        "type": "tool",
+                        "name": t_name,
+                        "args": t_args,
+                        "done": true,
+                        "ok": false,
+                        "status": "interrupted",
+                        "output": "",
+                        "at": t_at,
+                    }));
+                }
+            }
+
             match kind {
                 "user" => {
+                    let raw_t = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
+                    let clean_t = if raw_t.starts_with("<context>") {
+                        raw_t
+                            .split_once("</context>")
+                            .map(|(_, r)| r.trim())
+                            .unwrap_or("")
+                    } else {
+                        raw_t
+                    };
                     events.push(json!({
                         "type": "user",
-                        "text": v.get("text").and_then(|t| t.as_str()).unwrap_or(""),
+                        "text": clean_t,
                         "images": v.get("images").and_then(|i| i.as_u64()).unwrap_or(0),
                         "n": v.get("n").and_then(|n| n.as_u64()).unwrap_or(0),
                         "at": at,
                     }));
                 }
-                "thought" => {
+                "thought" | "reasoning" => {
                     let t = v.get("text").and_then(|t| t.as_str()).unwrap_or("");
                     if !t.is_empty() {
                         events.push(json!({
@@ -410,7 +545,63 @@ impl SessionHandle {
                         "at": at,
                     }));
                 }
-                "context_edit" => {
+                "tool_call" => {
+                    let tool_name = v
+                        .get("tool")
+                        .or_else(|| v.get("name"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("bash")
+                        .to_string();
+                    let args_val = match v.get("args") {
+                        Some(Value::String(s)) => {
+                            serde_json::from_str::<Value>(s).unwrap_or_else(|_| json!({}))
+                        }
+                        Some(other) if other.is_object() => other.clone(),
+                        _ => json!({}),
+                    };
+                    if tool_name == "finish" {
+                        continue;
+                    }
+                    pending_py_tool = Some((tool_name, args_val, at));
+                }
+                "tool_result" => {
+                    let tool_name = v
+                        .get("tool")
+                        .or_else(|| v.get("name"))
+                        .and_then(|s| s.as_str())
+                        .unwrap_or("bash")
+                        .to_string();
+                    if tool_name == "finish" {
+                        continue;
+                    }
+                    let (p_name, p_args, p_at) = pending_py_tool
+                        .take()
+                        .unwrap_or_else(|| (tool_name, json!({}), at));
+                    let killed = v.get("killed").and_then(|b| b.as_bool()).unwrap_or(false);
+                    let exit_code = v.get("exit_code").and_then(|i| i.as_i64()).unwrap_or(0);
+                    let dur = v.get("duration_s").and_then(|f| f.as_f64()).unwrap_or(0.0);
+                    let ok = !killed && exit_code == 0;
+                    let status = if killed {
+                        format!("killed after {dur:.1}s")
+                    } else if exit_code == 0 {
+                        format!("{dur:.1}s")
+                    } else {
+                        format!("exit {exit_code} · {dur:.1}s")
+                    };
+                    let out_raw = v.get("output").and_then(|s| s.as_str()).unwrap_or("");
+                    let output_text = read_python_tool_output(&self.dir, out_raw);
+                    events.push(json!({
+                        "type": "tool",
+                        "name": p_name,
+                        "args": p_args,
+                        "done": true,
+                        "ok": ok,
+                        "status": status,
+                        "output": output_text,
+                        "at": p_at,
+                    }));
+                }
+                "context_edit" | "transcript_edit" => {
                     events.push(json!({
                         "type": "context_edit",
                         "you": v.get("you").and_then(|b| b.as_bool()).unwrap_or(false),
@@ -467,6 +658,18 @@ impl SessionHandle {
                 }
                 _ => {}
             }
+        }
+        if let Some((t_name, t_args, t_at)) = pending_py_tool.take() {
+            events.push(json!({
+                "type": "tool",
+                "name": t_name,
+                "args": t_args,
+                "done": true,
+                "ok": false,
+                "status": "interrupted",
+                "output": "",
+                "at": t_at,
+            }));
         }
         events
     }
@@ -670,6 +873,49 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+pub fn read_python_tool_output(session_dir: &Path, raw_output: &str) -> String {
+    if raw_output.is_empty() {
+        return String::new();
+    }
+    let candidate = Path::new(raw_output);
+    let resolved = if candidate.is_file() {
+        Some(candidate.to_path_buf())
+    } else if let Some(fname) = candidate.file_name() {
+        let local = session_dir.join("log").join("outputs").join(fname);
+        if local.is_file() {
+            Some(local)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let Some(file_path) = resolved else {
+        return raw_output.to_string();
+    };
+    let Ok(bytes) = fs::read(&file_path) else {
+        return String::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let body = if text.starts_with("$ ") {
+        text.split_once('\n').map(|(_, rest)| rest).unwrap_or("")
+    } else {
+        text.as_ref()
+    };
+    let chars: Vec<char> = body.chars().collect();
+    if chars.len() > 40_000 {
+        let head: String = chars[..20_000].iter().collect();
+        let tail: String = chars[chars.len() - 20_000..].iter().collect();
+        format!(
+            "{head}\n… [{} chars truncated] …\n{tail}",
+            chars.len() - 40_000
+        )
+    } else {
+        body.to_string()
+    }
 }
 
 pub fn now_unix() -> f64 {
