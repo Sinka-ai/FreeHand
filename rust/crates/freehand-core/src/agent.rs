@@ -12,7 +12,7 @@ use crate::prompt::{build_context_block, render_runtime_prompt};
 use crate::providers::{
     call_provider_with_options, ProviderError, StreamDelta, TokenUsage, ToolCallRequest,
 };
-use crate::session::SessionHandle;
+use crate::session::{SessionHandle, TokenTotals};
 use crate::snapshots::{ChangedFileInfo, SnapshotManager};
 use crate::transcript::{TranscriptEditOutcome, TranscriptManager};
 use anyhow::Result;
@@ -34,6 +34,7 @@ pub enum AgentEvent {
     ModelCall {
         turn: u64,
     },
+    Usage(TokenTotals),
     TextDelta(String),
     ReasoningDelta(String),
     BlockEnd,
@@ -430,6 +431,7 @@ impl Agent {
             step_turns += 1;
             self.apply_usage(&turn_out.usage, cred.is_chatgpt_plan);
             let _ = self.session.save_meta();
+            emit(AgentEvent::Usage(self.session.meta.token_totals()));
 
             // Record thought & assistant text in journal
             if !turn_out.reasoning_text.trim().is_empty() {
@@ -756,6 +758,7 @@ impl Agent {
 
             self.apply_usage(&out.usage, cred.is_chatgpt_plan);
             self.session.meta.last_context_tokens = saved_last_ctx;
+            emit(AgentEvent::Usage(self.session.meta.token_totals()));
             if !out.assistant_text.trim().is_empty() {
                 summary_parts.push(out.assistant_text.trim().to_string());
             }

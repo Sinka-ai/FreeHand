@@ -106,7 +106,35 @@ fn default_idle() -> String {
     "idle".to_string()
 }
 
+/// Session totals, not the size of the latest request. Cached tokens are part of the input.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct TokenTotals {
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+}
+
+impl TokenTotals {
+    pub fn total(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+}
+
 impl SessionMeta {
+    pub fn token_totals(&self) -> TokenTotals {
+        TokenTotals {
+            input_tokens: self.input_tokens,
+            cached_tokens: self.cached_tokens,
+            output_tokens: self.output_tokens,
+        }
+    }
+
+    pub fn set_token_totals(&mut self, usage: TokenTotals) {
+        self.input_tokens = usage.input_tokens;
+        self.cached_tokens = usage.cached_tokens;
+        self.output_tokens = usage.output_tokens;
+    }
+
     pub fn new(session_id: &str) -> Self {
         Self {
             session_id: session_id.to_string(),

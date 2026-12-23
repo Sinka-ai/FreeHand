@@ -1839,6 +1839,12 @@ function showEvent(ev) {
       toBottom();
       break;
     }
+    case "usage":
+      if (!view.replaying && view.state) {
+        view.state.usage = ev.usage;
+        hint();
+      }
+      break;
     case "model_call":
       view.callNodes = new Set();
       view.retry = null;
@@ -2970,6 +2976,13 @@ function drawModel() {
   chip.hidden = !from.model;
 }
 
+function tokenUsage(usage, format = tokens) {
+  const { input_tokens: input = 0, cached_tokens: cached = 0, output_tokens: output = 0 } = usage || {};
+  if (!input && !output) return "";
+  const cache = cached ? ` (${format(cached)} cached)` : "";
+  return `${format(input)} in${cache} · ${format(output)} out · ${format(input + output)} tokens`;
+}
+
 function hint() {
   const busy = view.state && view.state.busy;
   const stopping = busy && view.state && view.state.stopping;
@@ -2978,7 +2991,13 @@ function hint() {
       : `Enter sends for the next step · ${MOD}Enter queues · Esc stops`)
     : view.state && view.state.elsewhere ? "Working in another Freehand window or terminal: followed here as it goes"
       : `Enter sends · ${MOD}Enter queues · Shift+Enter new line`;
-  $("hint").replaceChildren(el("span", "", left));
+  const hint = $("hint"), usage = tokenUsage(view.state?.usage);
+  hint.replaceChildren(el("span", "", left));
+  if (usage) {
+    const meter = el("span", "token-usage", usage);
+    meter.title = tokenUsage(view.state.usage, (n) => n.toLocaleString("en-US"));
+    hint.append(meter);
+  }
 }
 
 // ---- the sidebar --------------------------------------------------------------------------------------------------
@@ -6611,7 +6630,9 @@ $("more").addEventListener("click", () => {
   const st = view.state;
   const used = st.context_window ? `${tokens(st.context_tokens)} of ${tokens(st.context_window)} tokens in context`
     : "";
+  const usage = tokenUsage(st.usage, (n) => n.toLocaleString("en-US"));
   popMenu($("more"), sessionMenu(view.session, st.title, st, $("more"), [
+    ...(usage ? [usage] : []),
     ...(used || st.cost ? [[used, st.cost].filter(Boolean).join(" · ")] : []),
     ["Undo those changes", () => undo()],
     ["Go back to an earlier message", () => pickRewind()],

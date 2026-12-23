@@ -54,6 +54,7 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(target_os = "macos")]
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -1777,6 +1778,7 @@ async fn handle_workbench_get(
             Err(err) => workbench_err_response(err),
         },
         "usage" | "tasks" => {
+            let auth = AuthStore::load();
             let items: Vec<Value> = list_all_sessions()
                 .into_iter()
                 .map(|s| {
@@ -1785,8 +1787,10 @@ async fn handle_workbench_get(
                     row["cost"] = json!(s.meta.cost_usd);
                     row["cost_known"] = json!(s.meta.cost_known);
                     row["model"] = json!(s.config.model);
-                    row["service"] = json!(s.config.provider);
-                    row["plan"] = json!(false);
+                    // Usage opens filtered by the service label from the active session, not the wire protocol.
+                    let (service, _) = describe_service_and_account(&s.config, &auth);
+                    row["plan"] = json!(service == "ChatGPT plan");
+                    row["service"] = json!(service);
                     row["input"] = json!(s.meta.input_tokens);
                     row["output"] = json!(s.meta.output_tokens);
                     row["status"] = json!(if busy { "running" } else { "idle" });

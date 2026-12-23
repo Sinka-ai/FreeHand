@@ -1127,6 +1127,8 @@
         const from = since(period);
         const found = data.items.filter((s) => s.updated >= from && mine(s));
         const cost = found.reduce((n, s) => n + (s.cost || 0), 0);
+        const input = found.reduce((n, s) => n + (s.input || 0), 0);
+        const output = found.reduce((n, s) => n + (s.output || 0), 0);
         // the same stretch of the period before, so "up 30%" compares like with like
         let change = null;
         {
@@ -1156,8 +1158,11 @@
         }
         head.append(total, periods);
         overview.append(head);
-        // nothing spent in the period: a sentence that says so, not an empty chart that looks broken
+        // A plan or a model with no known price can have usage without a dollar amount.
+        const totalTokens = (input + output).toLocaleString();
         overview.append(cost > 0 ? usageChart(found, period)
+          : input + output > 0 ? el("div", "usage-empty",
+            tr(`${totalTokens} tokens used in this period.`, `这段时间使用了 ${totalTokens} tokens。`))
           : el("div", "usage-empty", onPlan() ? tr("Nothing used on this plan in this period.",
             "这段时间没有使用该订阅。") : tr("Nothing spent in this period.", "这段时间没有花费。")));
         const figures = el("div", "usage-figures");
@@ -1165,8 +1170,8 @@
           box.append(el("span", "", label), el("b", "", n)); return box; };
         figures.append(stat(tr("Conversations", "会话"), found.length.toLocaleString()),
           stat(tr("Per conversation", "平均每个会话"), found.length ? money(cost / found.length) : "—"),
-          stat(tr("Input tokens", "输入 tokens"), tokens(found.reduce((n, s) => n + (s.input || 0), 0))),
-          stat(tr("Output tokens", "输出 tokens"), tokens(found.reduce((n, s) => n + (s.output || 0), 0))));
+          stat(tr("Input tokens", "输入 tokens"), tokens(input)),
+          stat(tr("Output tokens", "输出 tokens"), tokens(output)));
         overview.append(figures);
         result.replaceChildren(overview);
 

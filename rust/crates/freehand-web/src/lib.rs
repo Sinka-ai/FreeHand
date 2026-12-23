@@ -938,6 +938,17 @@ mod tests {
             "WebSocket unavailable; using HTTPS SSE"
         );
 
+        let usage = freehand_core::session::TokenTotals {
+            input_tokens: 300,
+            cached_tokens: 100,
+            output_tokens: 40,
+        };
+        ctrl.handle_agent_event(AgentEvent::Usage(usage));
+        let event = broadcast_rx.recv().await.unwrap();
+        assert_eq!(event.payload["type"], "usage");
+        assert_eq!(event.payload["usage"], json!(usage));
+        assert_eq!(ctrl.state_json()["usage"], json!(usage));
+
         // Attach a live steer channel while busy + test queued image storage + live steer delivery
         let (steer_tx, mut steer_rx) = mpsc::unbounded_channel::<String>();
         {
@@ -1545,6 +1556,13 @@ for line in sys.stdin:
 
         let work = tmp.path().join("proj");
         fs::create_dir_all(&work).unwrap();
+        // A checkout above the system temp directory must not become this session's active project.
+        assert!(StdCommand::new("git")
+            .args(["init", "-q"])
+            .current_dir(&work)
+            .status()
+            .unwrap()
+            .success());
         let work_canon = fs::canonicalize(&work).unwrap();
         let work_str = work_canon.to_string_lossy().to_string();
 
@@ -1608,6 +1626,8 @@ for line in sys.stdin:
             .unwrap(),
         )
         .unwrap();
+        let usage = json!({"input_tokens": 2400, "cached_tokens": 1024, "output_tokens": 57});
+        fs::write(sdir.join(".state/meta.json"), usage.to_string()).unwrap();
         let out_txt = sdir.join("log").join("outputs").join("t001_c1.txt");
         fs::write(&out_txt, "$ echo hi\nhi from python\n").unwrap();
         fs::write(
@@ -1681,6 +1701,22 @@ for line in sys.stdin:
             .json()
             .await
             .unwrap();
+        assert_eq!(open_json["state"]["usage"], usage);
+        let stats: Value = client
+            .get(format!("{base}/api/workbench/usage"))
+            .bearer_auth(&srv.token)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let row = &stats["items"][0];
+        assert_eq!(row["service"], open_json["state"]["service"]);
+        assert_eq!(row["service"], st_json["service"]);
+        assert_eq!(row["input"], 2400);
+        assert_eq!(row["output"], 57);
+
         let sess_scope = open_json["state"]["models_scope"]
             .as_str()
             .unwrap()

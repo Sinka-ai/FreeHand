@@ -773,7 +773,8 @@ mod tests {
                         ),
                         1 => concat!(
                             "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"call_id\":\"c_good\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"printf 'safe_ok' > safe.txt\\\"}\"}}\n\n",
-                            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":260,\"output_tokens\":22}}}\n\n"
+                            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":260,",
+                            "\"input_tokens_details\":{\"cached_tokens\":100},\"output_tokens\":22}}}\n\n"
                         ),
                         2 => concat!(
                             "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Completed **safely**!\"}\n\n",
@@ -833,13 +834,14 @@ mod tests {
             "data:image/png;base64,{}",
             base64::Engine::encode(&base64::engine::general_purpose::STANDARD, png_bytes)
         );
+        let (ev_tx, mut ev_rx) = mpsc::unbounded_channel();
         let res = agent
             .run_turn(
                 Some(UserTurnInput {
                     text: "Run task safely".into(),
                     image_data_urls: vec![b64_img],
                 }),
-                None,
+                Some(ev_tx),
                 CancellationToken::new(),
             )
             .await
@@ -847,6 +849,16 @@ mod tests {
 
         assert_eq!(res.status, "replied");
         assert_eq!(res.turns_used, 3);
+        let mut totals = Vec::new();
+        while let Ok(event) = ev_rx.try_recv() {
+            if let AgentEvent::Usage(u) = event {
+                totals.push((u.input_tokens, u.cached_tokens, u.output_tokens, u.total()));
+            }
+        }
+        assert_eq!(
+            totals,
+            [(200, 0, 25, 225), (460, 100, 47, 507), (770, 100, 61, 831)]
+        );
         assert_eq!(saw_hook_veto_in_wire.load(Ordering::SeqCst), 1);
         assert_eq!(
             fs::read_to_string(work_dir.join("safe.txt")).unwrap(),

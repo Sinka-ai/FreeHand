@@ -449,6 +449,15 @@ impl SessionController {
                     "turn": turn,
                 }));
             }
+            AgentEvent::Usage(usage) => {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .session
+                    .meta
+                    .set_token_totals(usage);
+                self.emit(json!({ "type": "usage", "usage": usage }));
+            }
             AgentEvent::TextDelta(delta) => {
                 {
                     let mut g = self.inner.lock().unwrap();
@@ -1108,6 +1117,7 @@ pub fn build_controller_state(inner: &ControllerInner) -> Value {
         "connection": conn_id,
         "account": account_label,
         "service": service_label,
+        "usage": s.meta.token_totals(),
         "context_tokens": used,
         "context_window": window,
         "context_share": share,
