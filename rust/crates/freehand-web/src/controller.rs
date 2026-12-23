@@ -1140,19 +1140,11 @@ pub fn describe_service_and_account(
     cfg: &freehand_core::config::SessionConfig,
     store: &AuthStore,
 ) -> (String, String) {
-    if cfg.provider == "openai-responses"
-        && cfg
-            .api_base
-            .trim_end_matches('/')
-            .eq_ignore_ascii_case("https://api.openai.com/v1")
-        && cfg.api_key_env.is_none()
-    {
-        if let Some(acc) = store.active_account() {
-            return (
-                "ChatGPT plan".into(),
-                acc.email.clone().unwrap_or_else(|| "ChatGPT".into()),
-            );
-        }
+    if let Some(acc) = store.chatgpt_account_for(cfg) {
+        return (
+            "ChatGPT plan".into(),
+            acc.email.clone().unwrap_or_else(|| "ChatGPT".into()),
+        );
     }
     for svc in SERVICES {
         if svc

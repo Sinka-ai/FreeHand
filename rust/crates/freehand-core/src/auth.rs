@@ -82,6 +82,23 @@ impl AuthStore {
         }
         self.accounts.values().next()
     }
+
+    pub fn chatgpt_account_for(&self, cfg: &SessionConfig) -> Option<&OAuthAccount> {
+        // Python can give a ChatGPT profile a generated key variable. Only auto mode
+        // should interpret that variable as a request to use an API key instead.
+        let use_sign_in = cfg.auth == "chatgpt" || (cfg.auth == "auto" && cfg.api_key_env.is_none());
+        if !use_sign_in
+            || cfg.provider != "openai-responses"
+            || !cfg
+                .api_base
+                .trim_end_matches('/')
+                .eq_ignore_ascii_case(default_api_base_for_provider("openai-responses"))
+            || cfg.extra.get("gateway").is_some_and(|g| !g.is_null())
+        {
+            return None;
+        }
+        self.active_account().filter(|a| !a.access_token.is_empty())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -170,34 +187,26 @@ pub async fn resolve_credential(cfg: &SessionConfig) -> Result<ResolvedCredentia
     let store = AuthStore::load();
     let lower_base = cfg.api_base.to_lowercase();
 
-    // 1. Check ChatGPT OAuth if using openai-responses against official OpenAI API without custom key env
-    let is_official_openai = cfg
-        .api_base
-        .trim_end_matches('/')
-        .eq_ignore_ascii_case("https://api.openai.com/v1");
-    if cfg.provider == "openai-responses"
-        && is_official_openai
-        && cfg.api_key_env.is_none()
-        && (cfg.auth == "auto" || cfg.auth == "chatgpt")
-    {
-        if let Some(acc) = store.active_account() {
-            if !acc.access_token.is_empty() {
-                let mut token = acc.access_token.clone();
-                let now = chrono::Utc::now().timestamp() as f64;
-                if acc.expires_at > 0.0 && (acc.expires_at - now) < 300.0 {
-                    if let Ok(refreshed) = crate::oauth::refresh_chatgpt_oauth_account(acc).await {
-                        token = refreshed;
-                    }
-                }
-                return Ok(ResolvedCredential {
-                    token,
-                    source: CredentialSource::ChatGptOAuth {
-                        email: acc.email.clone(),
-                    },
-                    is_chatgpt_plan: true,
-                });
+    if let Some(acc) = store.chatgpt_account_for(cfg) {
+        let mut token = acc.access_token.clone();
+        let now = chrono::Utc::now().timestamp() as f64;
+        if acc.expires_at > 0.0 && (acc.expires_at - now) < 300.0 {
+            if let Ok(refreshed) = crate::oauth::refresh_chatgpt_oauth_account(acc).await {
+                token = refreshed;
             }
         }
+        return Ok(ResolvedCredential {
+            token,
+            source: CredentialSource::ChatGptOAuth {
+                email: acc.email.clone(),
+            },
+            is_chatgpt_plan: true,
+        });
+    }
+    if cfg.auth == "chatgpt" {
+        return Err(anyhow!(
+            "ChatGPT sign-in requires the official OpenAI Responses endpoint and an active `freehand login`."
+        ));
     }
 
     // 1b. GitHub Copilot (`provider = "copilot"`)

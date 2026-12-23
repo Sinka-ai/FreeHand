@@ -317,16 +317,8 @@ fn default_env_for_provider(prov: &str) -> &'static str {
 }
 
 pub fn compute_connection_credential(conn_cfg: &Map<String, Value>) -> Value {
-    let prov = conn_cfg
-        .get("provider")
-        .and_then(|v| v.as_str())
-        .unwrap_or("openai-responses");
-    let auth_mode = conn_cfg
-        .get("auth")
-        .and_then(|v| v.as_str())
-        .unwrap_or("auto");
-
-    if auth_mode == "none" {
+    let cfg = session_config_from_connection_map("", conn_cfg);
+    if cfg.auth == "none" {
         return json!({
             "source": "none",
             "variable": "",
@@ -336,32 +328,23 @@ pub fn compute_connection_credential(conn_cfg: &Map<String, Value>) -> Value {
     }
 
     let store = AuthStore::load();
-    let base = conn_cfg
-        .get("api_base")
-        .and_then(|v| v.as_str())
-        .unwrap_or_else(|| default_api_base_for_provider(prov))
-        .trim_end_matches('/');
-    let explicit_env = conn_cfg
-        .get("gateway")
-        .and_then(|g| g.get("api_key_env"))
-        .and_then(|v| v.as_str())
-        .or_else(|| conn_cfg.get("api_key_env").and_then(|v| v.as_str()))
-        .filter(|s| !s.is_empty());
-
-    let is_openai_official =
-        prov == "openai-responses" && base.eq_ignore_ascii_case("https://api.openai.com/v1");
-    if (auth_mode == "chatgpt" || (auth_mode == "auto" && is_openai_official && explicit_env.is_none()))
-        && store.active_account().is_some()
-    {
+    let signed_in = store.chatgpt_account_for(&cfg).is_some();
+    if signed_in || cfg.auth == "chatgpt" {
         return json!({
-            "source": "sign-in",
+            "source": if signed_in { "sign-in" } else { "" },
             "variable": "",
-            "ready": true,
+            "ready": signed_in,
             "saved": false,
         });
     }
 
-    let env_var = explicit_env.unwrap_or_else(|| default_env_for_provider(prov));
+    let env_var = conn_cfg
+        .get("gateway")
+        .and_then(|g| g.get("api_key_env"))
+        .and_then(|v| v.as_str())
+        .or(cfg.api_key_env.as_deref())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| default_env_for_provider(&cfg.provider));
     let in_env = !env_var.is_empty()
         && std::env::var(env_var)
             .ok()

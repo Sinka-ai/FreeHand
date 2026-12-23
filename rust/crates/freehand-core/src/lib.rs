@@ -1215,6 +1215,57 @@ for raw in sys.stdin:
     }
 
     #[tokio::test]
+    async fn test_python_chatgpt_connection_with_generated_key_env() {
+        use crate::auth::{resolve_credential, OAuthAccount};
+
+        let _guard = env_lock().lock().await;
+        let tmp = tempfile::tempdir().unwrap();
+        std::env::set_var("FREEHAND_HOME", tmp.path());
+        let key_env = "FREEHAND_CONNECTION_012345ABCDEF_API_KEY";
+        let mut store = AuthStore::default();
+        store.accounts.insert(
+            "test".into(),
+            OAuthAccount {
+                access_token: uuid::Uuid::new_v4().to_string(),
+                plan_usage: true,
+                ..Default::default()
+            },
+        );
+        store.save().unwrap();
+
+        let mut cfg = SessionConfig {
+            auth: "chatgpt".into(),
+            api_key_env: Some(key_env.into()),
+            ..Default::default()
+        };
+        let cred = resolve_credential(&cfg).await.unwrap();
+        assert!(cred.is_chatgpt_plan);
+
+        store
+            .api_keys
+            .insert(key_env.into(), uuid::Uuid::new_v4().to_string());
+        store.save().unwrap();
+        assert!(resolve_credential(&cfg).await.unwrap().is_chatgpt_plan);
+        for mode in ["auto", "api_key"] {
+            cfg.auth = mode.into();
+            assert!(!resolve_credential(&cfg).await.unwrap().is_chatgpt_plan);
+        }
+        cfg.auth = "chatgpt".into();
+        cfg.extra
+            .insert("gateway".into(), json!({"api_base": "https://example.invalid/v1"}));
+        assert!(resolve_credential(&cfg).await.is_err());
+        cfg.extra.insert("gateway".into(), Value::Null);
+        assert!(resolve_credential(&cfg).await.unwrap().is_chatgpt_plan);
+        cfg.api_base = "https://example.invalid/v1".into();
+        assert!(resolve_credential(&cfg).await.is_err());
+
+        cfg.api_base = SessionConfig::default().api_base;
+        store.accounts.clear();
+        store.save().unwrap();
+        assert!(resolve_credential(&cfg).await.is_err());
+    }
+
+    #[tokio::test]
     async fn test_python_config_and_session_interoperability() {
         let _guard = env_lock().lock().await;
         let tmp = tempfile::tempdir().unwrap();
