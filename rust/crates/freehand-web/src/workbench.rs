@@ -309,10 +309,6 @@ fn credential_profile(conn_cfg: &Map<String, Value>) -> SessionConfig {
 }
 
 pub fn compute_connection_credential(conn_cfg: &Map<String, Value>) -> Value {
-    let prov = conn_cfg
-        .get("provider")
-        .and_then(|v| v.as_str())
-        .unwrap_or("openai-responses");
     let auth_mode = conn_cfg
         .get("auth")
         .and_then(|v| v.as_str())
@@ -328,26 +324,8 @@ pub fn compute_connection_credential(conn_cfg: &Map<String, Value>) -> Value {
     }
 
     let store = AuthStore::load();
-    let base = conn_cfg
-        .get("api_base")
-        .and_then(|v| v.as_str())
-        .unwrap_or_else(|| default_api_base_for_provider(prov))
-        .trim_end_matches('/');
-    let explicit_env = conn_cfg
-        .get("gateway")
-        .and_then(|g| g.get("api_key_env"))
-        .and_then(|v| v.as_str())
-        .or_else(|| conn_cfg.get("api_key_env").and_then(|v| v.as_str()))
-        .filter(|s| !s.is_empty());
-
-    let is_openai_official =
-        prov == "openai-responses" && base.eq_ignore_ascii_case("https://api.openai.com/v1");
-    if is_openai_official
-        && !conn_cfg.contains_key("gateway")
-        && (auth_mode == "chatgpt"
-            || (auth_mode == "auto" && matches!(explicit_env, None | Some("OPENAI_API_KEY"))))
-        && store.active_account().is_some()
-    {
+    let profile = credential_profile(conn_cfg);
+    if store.chatgpt_account_for(&profile).is_some() {
         return json!({
             "source": "sign-in",
             "variable": "",
@@ -356,7 +334,6 @@ pub fn compute_connection_credential(conn_cfg: &Map<String, Value>) -> Value {
         });
     }
 
-    let profile = credential_profile(conn_cfg);
     let key = freehand_core::auth::key_env_for_config(&profile);
     let env_var = key.as_deref().unwrap_or("");
     let in_env = !env_var.is_empty()
